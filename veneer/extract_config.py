@@ -145,6 +145,17 @@ class SourceExtractor(object):
         for model_type, table in params.items():
             self.write_csv('%s-%s'%(param_prefix,model_type),table)
 
+        # Scalar values of inputs: used wherever Source has no time series attached to an input
+        try:
+            input_values = source.tabulate_input_values(**kwargs)
+        except Exception as e:
+            self.progress(f'Could not tabulate input values for {path}: {e}')
+            return
+        for model_type, table in input_values.items():
+            if table is None or len(table.columns) <= len(source.name_columns):
+                continue
+            self.write_csv('%si-%s'%(param_prefix,model_type),table)
+
     def _extract_piecewise_routing_tables(self):
         piecewise_links = self.v.model.link.routing.get_param_values('link.Name if not i_0.FlowRouting.IsGeneric else None')
         piecewise_links = [p for p in piecewise_links if p is not None]

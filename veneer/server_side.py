@@ -1578,6 +1578,26 @@ class VeneerNetworkElementActions(object):
 
         return self._tabulate_properties(properties, values, model_type, **kwargs)
 
+    def tabulate_input_values(self, model_type=None, **kwargs):
+        '''
+        Build DataFrame of the current (scalar) values of model inputs.
+
+        Source models hold every input as a scalar property, with time series attached only where
+        configured. Where no time series is attached, the scalar is the value used in the simulation.
+        (Where a time series IS attached, the value reflects the last timestep run.)
+
+        model_type - model type of interest.
+
+        If None (default), do for ALL models used and return a dictionary of model types => dataframes.
+        '''
+        def properties(m):
+            return self._ironpy.find_inputs(m)
+
+        def values(p, **kwargs):
+            return self.get_param_values(p, **kwargs)
+
+        return self._tabulate_properties(properties, values, model_type, **kwargs)
+
     def tabulate_functions(self, model_type=None, **kwargs):
         def properties(m):
             return self._ironpy.find_inputs(m)
