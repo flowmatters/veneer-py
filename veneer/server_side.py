@@ -1084,6 +1084,9 @@ class VeneerIronPython(object):
         s += '  theList.Add(c)\n'
         s += '  H.InitialiseModelsForConstituent(scenario,c)\n'
         s += 'H.EnsureElementsHaveConstituentProviders(scenario)\n'
+        # Rebuild the constituent recorders, as Source's constituents dialog
+        # does. Without it, nodes can't record the new constituent.
+        s += 'scenario.Network.OnConstituentChanged()\n'
         return self._safe_run(s)
 
     def get_constituent_sources(self):
