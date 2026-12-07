@@ -2,10 +2,14 @@ import io
 import json
 import os
 import tempfile
+import threading
+from collections import deque
+from datetime import datetime
 from typing import DefaultDict
 import pandas as pd
 from veneer.actions import get_big_data_source
 import veneer
+from veneer.general import parse_veneer_date
 from string import Template
 import argparse
 import logging
@@ -13,6 +17,191 @@ import logging
 from veneer.manage import VENEER_EXE_FN, create_command_line, kill_all_now
 import veneer.manage as manage
 logger = logging.getLogger(__name__)
+
+# Lines that legacy VeneerCmd builds print when the server thread dies mid-run (eg when a
+# simulation is asked to run outside the period covered by its input data). The process then
+# blocks on Console.ReadLine, so without intervention the conversion hangs indefinitely.
+VENEER_CRASH_MARKERS = (
+    'Failure on Port',
+    'Press Enter to continue',
+)
+
+# Seconds to wait for Veneer to load a project (manage.start's own default is 600 s, which large
+# models on old Source versions can exceed). Override with --startuptimeout or "startuptimeout"
+# in the config file; 0 waits indefinitely.
+DEFAULT_STARTUP_TIMEOUT = 3600.0
+
+class SimulationFailedError(RuntimeError):
+    '''A Source simulation, run as part of extracting results, did not complete.
+
+    The message carries the requested time period, any input data that does not cover that
+    period and any Veneer crash output that was captured, so that the cause can be identified
+    from the conversion log alone.'''
+    pass
+
+def _parse_run_date(txt):
+    '''Parse a run start/end date as passed to run_model (dd/mm/yyyy) or as given on the
+    command line (yyyy/mm/dd). Returns None for None.'''
+    if txt is None:
+        return None
+    if hasattr(txt, 'strftime'):
+        return datetime(txt.year, txt.month, txt.day)
+    for fmt in ('%d/%m/%Y', '%Y/%m/%d', '%Y-%m-%d'):
+        try:
+            return datetime.strptime(txt, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f'Unrecognised date: {txt!r}')
+
+def _parse_summary_date(txt):
+    if not txt:
+        return None
+    try:
+        return parse_veneer_date(txt)
+    except (ValueError, TypeError):
+        pass
+    try:
+        return pd.Timestamp(txt).to_pydatetime()
+    except (ValueError, TypeError):
+        return None
+
+def _iterate_data_source_series(data_sources):
+    '''Yield (data source, input set item, series name, start, end) for each time series in a
+    /dataSources summary, skipping entries without parseable dates.'''
+    for ds in data_sources or []:
+        for item in ds.get('Items') or []:
+            for detail in item.get('Details') or []:
+                ts = detail.get('TimeSeries') or {}
+                start = _parse_summary_date(ts.get('StartDate'))
+                end = _parse_summary_date(ts.get('EndDate'))
+                if start is None or end is None:
+                    continue
+                yield ds.get('Name'), item.get('Name'), detail.get('Name'), start, end
+
+def period_coverage_issues(data_sources, start, end):
+    '''Time series in data_sources (a /dataSources summary) that do not cover start..end.
+
+    start and end are datetimes (either may be None, meaning unconstrained). Returns a list of
+    dicts with data_source, input_set, series, start and end.
+
+    Not every data source is necessarily used by the model, so an issue here is a strong hint,
+    not proof, that the requested period is the problem.'''
+    issues = []
+    for ds_name, input_set, series, s, e in _iterate_data_source_series(data_sources):
+        if (start is not None and s.date() > start.date()) or (end is not None and e.date() < end.date()):
+            issues.append(dict(data_source=ds_name, input_set=input_set, series=series, start=s, end=e))
+    return issues
+
+def common_data_period(data_sources):
+    '''(latest start, earliest end) across every time series in data_sources, or (None, None).'''
+    starts, ends = [], []
+    for _, _, _, s, e in _iterate_data_source_series(data_sources):
+        starts.append(s)
+        ends.append(e)
+    if not starts:
+        return None, None
+    return max(starts), min(ends)
+
+def describe_coverage_issues(issues, data_sources=None, max_series=5):
+    '''Human readable summary of period_coverage_issues, grouped by data source.'''
+    if not issues:
+        return ''
+    by_source = {}
+    for issue in issues:
+        by_source.setdefault(issue['data_source'], []).append(issue)
+    lines = [f'{len(issues)} input time series do not cover the requested time period:']
+    for ds_name, ds_issues in by_source.items():
+        latest_start = max(i['start'] for i in ds_issues)
+        earliest_end = min(i['end'] for i in ds_issues)
+        lines.append(f'  * {ds_name}: {len(ds_issues)} series, '
+                     f'covering at most {latest_start:%Y/%m/%d} to {earliest_end:%Y/%m/%d}')
+        for i in ds_issues[:max_series]:
+            lines.append(f'      - {i["series"]} ({i["start"]:%Y/%m/%d} to {i["end"]:%Y/%m/%d})')
+        if len(ds_issues) > max_series:
+            lines.append(f'      - ... and {len(ds_issues) - max_series} more')
+    if data_sources is not None:
+        s, e = common_data_period(data_sources)
+        if s is not None and s <= e:
+            lines.append(f'  All data sources together cover {s:%Y/%m/%d} to {e:%Y/%m/%d}; '
+                         f'consider --timeperiod {s:%Y/%m/%d}-{e:%Y/%m/%d}')
+    return '\n'.join(lines)
+
+def find_crash_marker(line):
+    '''The VENEER_CRASH_MARKERS entry found in a line of Veneer output, or None.'''
+    line = line.replace('\x00', '')
+    for marker in VENEER_CRASH_MARKERS:
+        if marker in line:
+            return marker
+    return None
+
+class _VeneerCrashWatch(threading.Thread):
+    '''Follow the captured output of a Veneer instance and kill the instance if it reports a
+    crash (see VENEER_CRASH_MARKERS) or note if it exits unexpectedly.
+
+    Killing the crashed instance turns an indefinite hang (the client waiting on a run that will
+    never finish, the server waiting for Enter) into a connection error that the client reports.
+    Findings are recorded in `state` ('crash' and/or 'exited') for inclusion in error messages.'''
+
+    def __init__(self, log_path, pid, state, poll=5.0, kill=None, is_alive=None, context_lines=30):
+        super().__init__(daemon=True, name=f'veneer-crash-watch-{pid}')
+        self.log_path = log_path
+        self.pid = pid
+        self.state = state
+        self.poll = poll
+        self._kill = kill or (lambda: kill_all_now([pid]))
+        self._is_alive = is_alive or self._pid_alive
+        self._stopping = threading.Event()
+        self._context = deque(maxlen=context_lines)
+
+    def _pid_alive(self):
+        import psutil
+        try:
+            return psutil.Process(self.pid).status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
+    def stop(self):
+        self._stopping.set()
+
+    def run(self):
+        pos = 0
+        partial = ''
+        while not self._stopping.wait(self.poll):
+            try:
+                with open(self.log_path, 'r', encoding='utf-8', errors='replace') as fp:
+                    fp.seek(pos)
+                    chunk = fp.read()
+                    pos = fp.tell()
+            except OSError:
+                chunk = ''
+            if chunk:
+                lines = (partial + chunk).split('\n')
+                partial = lines.pop()
+                for line in lines:
+                    line = line.replace('\x00', '').rstrip('\r')
+                    if not line.strip():
+                        continue
+                    self._context.append(line)
+                    if find_crash_marker(line):
+                        self._on_crash(line)
+                        return
+            if self._stopping.is_set():
+                return
+            if not self._is_alive():
+                self.state['exited'] = True
+                self.state.setdefault('context', list(self._context))
+                logger.error('Veneer process %s exited unexpectedly. Last output:\n%s',
+                             self.pid, '\n'.join(self._context))
+                return
+
+    def _on_crash(self, line):
+        self.state['crash'] = {'line': line, 'context': list(self._context)}
+        logger.error('Veneer reported a failure (%r); killing process %s. Last output:\n%s',
+                     line, self.pid, '\n'.join(self._context))
+        try:
+            self._kill()
+        except Exception:
+            logger.warning('Could not kill crashed Veneer process %s', self.pid, exc_info=True)
 
 
 def _BEFORE_BATCH_NOP(slf,x,y):
@@ -71,6 +260,10 @@ class SourceExtractor(object):
             self.results = os.path.join(self.dest,'Results')
         self.climate_data_sources = climate_data_sources
         self.progress=progress
+        # Set by extract(): details of the Veneer instance (captured log path, any crash
+        # detected), used to explain simulation failures.
+        self.veneer_state = {}
+        self._period_issues = None
 
     def _ensure(self):
         if not os.path.exists(self.current_dest):
@@ -418,9 +611,62 @@ class SourceExtractor(object):
         self.v.configure_recording(enable=recorders)
         self.progress('Configured recorders')
 
+    def check_time_period(self,start=None,end=None):
+        '''Log the period covered by the model's input data and warn about any input time
+        series that do not cover the requested start..end (dd/mm/yyyy strings or dates).
+
+        Returns the list from period_coverage_issues, or None if the check could not be made.
+        Never raises: this is diagnostic only.'''
+        try:
+            data_sources = getattr(self,'data_sources',None)
+            if data_sources is None:
+                data_sources = self.v.data_sources()
+                self.data_sources = data_sources
+            data_start, data_end = common_data_period(data_sources)
+            if data_start is not None:
+                self.progress(f'Input data sources together cover {data_start:%Y/%m/%d} to {data_end:%Y/%m/%d}')
+            if start is None and end is None:
+                self.progress('No time period requested: running with the period configured in the Source project')
+                self._period_issues = []
+                return self._period_issues
+            issues = period_coverage_issues(data_sources,_parse_run_date(start),_parse_run_date(end))
+            self._period_issues = issues
+            if issues:
+                logger.warning('TIME PERIOD: requested %s to %s. %s',start,end,
+                               describe_coverage_issues(issues,data_sources))
+            else:
+                self.progress(f'All input time series cover the requested period {start} to {end}')
+            return issues
+        except Exception:
+            logger.warning('Could not check input data coverage of the requested time period',exc_info=True)
+            return None
+
+    def _describe_run_failure(self,exc,start,end,batch_ix,n_batches):
+        lines = [f'Simulation failed (batch {batch_ix+1} of {n_batches}) '
+                 f'for requested period {start or "<project default>"} to {end or "<project default>"}: '
+                 f'{type(exc).__name__}: {exc}']
+        if self._period_issues:
+            lines.append('Likely cause: the requested time period extends beyond the input data.')
+            lines.append(describe_coverage_issues(self._period_issues,getattr(self,'data_sources',None)))
+        state = self.veneer_state or {}
+        crash = state.get('crash')
+        if crash:
+            lines.append(f'Veneer reported: {crash["line"]}')
+        elif state.get('exited'):
+            lines.append('The Veneer process exited during the run.')
+        context = (crash or {}).get('context') or state.get('context')
+        if context:
+            lines.append('Last Veneer output:')
+            lines.extend('  | '+ln for ln in context[-15:])
+        if state.get('log_path'):
+            lines.append(f'Full Veneer output: {state["log_path"]}')
+        return '\n'.join(lines)
+
     def extract_source_results(self,start=None,end=None,batches=False,start_batch=0,before_batch=_BEFORE_BATCH_NOP,**kwargs):
         self.current_dest = self.results
         self._ensure()
+
+        self.check_time_period(start,end)
 
         recording_batches = self._get_recorder_batches()
         if not batches:
@@ -440,7 +686,12 @@ class SourceExtractor(object):
 
             self.v.model.simulation.configure_assurance_rule(level='Warning',category='Data Sources')
 
-            self.v.run_model(start=start,end=end,**kwargs)
+            try:
+                self.v.run_model(start=start,end=end,**kwargs)
+            except Exception as e:
+                msg = self._describe_run_failure(e,start,end,ix,len(recording_batches))
+                logger.error(msg)
+                raise SimulationFailedError(msg) from e
             self.progress('Simulation done.')
 
             run_summary = self.v.retrieve_run()
@@ -562,6 +813,10 @@ def _arg_parser():
     parser.add_argument('-b','--buildpath',help='Path (directory) containing Veneer builds')
     parser.add_argument('--timeperiod',help='Time period for converted model (format yyyy/mm/dd-yyyy/mm/dd)',type=_parse_time_period_arg,default=None)#'2000/01/01-2000/12/31')
     parser.add_argument('--continue',help='Continue from previos terminated run',action='store_true',default=False)
+    parser.add_argument('--startuptimeout',type=float,default=DEFAULT_STARTUP_TIMEOUT,
+                        help='Seconds to wait for Veneer to load the project and become ready '
+                             f'(default {DEFAULT_STARTUP_TIMEOUT:g}; 0 waits indefinitely). Large models on '
+                             'older Source versions can take well over the default.')
     return parser
 
 def _parsed_args(parser):
@@ -583,13 +838,23 @@ def _parsed_args(parser):
 # def _get_veneer_command_line(veneer=None,sourceversion=None,buildpath=None,**kwargs):
 #     pass
 
-def _get_veneer(model_fn,port,veneerpath,sourceversion,buildpath,plugins,**kwargs):
+def _get_veneer(model_fn,port,veneerpath,sourceversion,buildpath,plugins,log_dir=None,**kwargs):
+    '''Returns (start, stop, state).
+
+    start() launches Veneer (unless connecting to an existing instance on `port`) and returns a
+    client. stop() kills it, and is safe to call when nothing is running. state is a dict,
+    updated in place, holding the current instance's captured output path ('log_path') and
+    anything the crash watch has found ('crash', 'exited', 'context').
+
+    With log_dir, each start() tees Veneer's output to a new file under log_dir, so output from
+    earlier instances (eg before a restart between batches) is kept.'''
+    state = {}
     if port:
         client = veneer.Veneer(port)
         def _nop():pass
         def _get():
             return client
-        return _get, _nop
+        return _get, _nop, state
 
     if not veneerpath:
         veneerpath = tempfile.mkdtemp('-veneer-extract-config')
@@ -610,16 +875,44 @@ def _get_veneer(model_fn,port,veneerpath,sourceversion,buildpath,plugins,**kwarg
                 'Pass the full path to an existing .rsproj as the first positional argument.'
                 % model_fn
             )
-        proc,port = manage.start(model_fn,1,debug=True,remote=kwargs.get('remote',True),veneer_exe=exe_path,additional_plugins=plugins,return_log_paths=False)
-        process_details['pid'] = proc[0]
+        for k in ('crash','exited','context','log_path'):
+            state.pop(k,None)
+        capture_dir = None
+        if log_dir:
+            process_details['starts'] = process_details.get('starts',0) + 1
+            capture_dir = os.path.join(log_dir,'start_%02d'%process_details['starts'])
+        startup_timeout = kwargs.get('startuptimeout',DEFAULT_STARTUP_TIMEOUT)
+        startup_timeout = float(startup_timeout) if startup_timeout else None  # 0/None: wait indefinitely
+        proc,port,log_paths = manage.start(model_fn,1,debug=True,remote=kwargs.get('remote',True),
+                                           veneer_exe=exe_path,additional_plugins=plugins,
+                                           capture_output_dir=capture_dir,return_log_paths=True,
+                                           startup_timeout=startup_timeout)
+        process = proc[0]
+        process_details['process'] = process
+        log_path = log_paths[0]
+        if log_path:
+            state['log_path'] = log_path
+            watch = _VeneerCrashWatch(log_path,process.pid,state,kill=lambda: kill_all_now([process]))
+            watch.start()
+            process_details['watch'] = watch
+            logger.info('Veneer (PID %d, port %d) output captured to %s',process.pid,port[0],log_path)
         client = veneer.Veneer(port[0])
         return client
 
     def stop():
-        logging.info('Stopping veneer process with PID:%d',process_details['pid'])
-        kill_all_now([process_details['pid']])
+        watch = process_details.pop('watch',None)
+        if watch is not None:
+            watch.stop()
+        process = process_details.pop('process',None)
+        if process is None:
+            return
+        logger.info('Stopping veneer process with PID:%d',process.pid)
+        try:
+            kill_all_now([process])
+        except Exception:
+            logger.warning('Could not stop Veneer process %d',process.pid,exc_info=True)
 
-    return start,stop
+    return start,stop,state
 
 def extract(converter_constructor,model,extractedfiles,run_args=None,**kwargs): # port,buildpath,veneerpath,sourceversion,plugins
     print(f'Extracting {model}...')
@@ -629,13 +922,25 @@ def extract(converter_constructor,model,extractedfiles,run_args=None,**kwargs): 
 
     model_fn = model
     model = model.split('/')[-1].split('\\')[-1].split('.')[0]
-    start_veneer, stop_veneer = _get_veneer(model_fn,**kwargs)
+    dest_dir = os.path.join(extractedfiles,model)
+    start_veneer, stop_veneer, veneer_state = _get_veneer(model_fn,log_dir=os.path.join(dest_dir,'veneer_logs'),**kwargs)
 
-    veneer_client = start_veneer() #port,buildpath,veneerpath,sourceversion,plugins)
+    # Whatever happens, don't leave Veneer running: a crashed legacy VeneerCmd otherwise sits
+    # waiting for Enter, holding memory, after this process has reported the failure.
+    try:
+        _extract(converter_constructor,model,model_fn,dest_dir,run_args,start_veneer,stop_veneer,veneer_state,**kwargs)
+    except BaseException as e:
+        logger.error('Extraction of %s failed: %s: %s',model,type(e).__name__,e)
+        raise
+    finally:
+        stop_veneer()
+    print(f'Extraction of {model} complete')
+
+def _extract(converter_constructor,model,model_fn,dest_dir,run_args,start_veneer,stop_veneer,veneer_state,**kwargs):
+    veneer_client = start_veneer()
 
     scenario_info = veneer_client.scenario_info()
     print(scenario_info)
-    dest_dir = os.path.join(extractedfiles,model)
     progress_fn = os.path.join(dest_dir,'progress.txt')
     def write_progress(stage:int):
         os.makedirs(dest_dir,exist_ok=True)
@@ -652,6 +957,7 @@ def extract(converter_constructor,model,extractedfiles,run_args=None,**kwargs): 
     converter = converter_constructor(veneer_client,
                                     dest_dir,
                                     progress=logging.info)
+    converter.veneer_state = veneer_state
 
     start_stage = get_progress() if kwargs.get('continue',False) else -1
     if start_stage < 0:
@@ -678,8 +984,6 @@ def extract(converter_constructor,model,extractedfiles,run_args=None,**kwargs): 
         run_args['end']=end
     print('Running with arguments',run_args)
     converter.extract_source_results(batches=True,start_batch=start_stage,before_batch=between_batches,**run_args)
-
-    stop_veneer()
 
     # TODO: Delete veneer command line
 
