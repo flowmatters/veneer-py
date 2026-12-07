@@ -36,8 +36,18 @@ class SimulationFailedError(RuntimeError):
 
     The message carries the requested time period, any input data that does not cover that
     period and any Veneer crash output that was captured, so that the cause can be identified
-    from the conversion log alone.'''
-    pass
+    from the conversion log alone. The same details are attributes: start, end (as requested),
+    batch (index of the failed recorder batch) and period_issues (from period_coverage_issues,
+    empty if every input covers the period, None if that could not be checked).'''
+    def __init__(self,msg,start=None,end=None,batch=None,period_issues=None):
+        super().__init__(msg)
+        self.start = start
+        self.end = end
+        self.batch = batch
+        self.period_issues = period_issues
+
+# Written to the extraction folder: the period the results were run for, and how it was chosen
+RUN_PERIOD_FN = 'run_period.json'
 
 def _parse_run_date(txt):
     '''Parse a run start/end date as passed to run_model (dd/mm/yyyy) or as given on the
@@ -65,9 +75,20 @@ def _parse_summary_date(txt):
     except (ValueError, TypeError):
         return None
 
+def _coverage_end(end, timestep):
+    '''The last day a series with its last value at `end` covers: the end of that month (or
+    year) for monthly (or annual) data, which is dated by the first day of its period.'''
+    step = (timestep or '').lower()
+    if 'month' in step:
+        return (pd.Timestamp(end) + pd.offsets.MonthEnd(0)).to_pydatetime()
+    if 'annual' in step or 'year' in step:
+        return (pd.Timestamp(end) + pd.offsets.YearEnd(0)).to_pydatetime()
+    return end
+
 def _iterate_data_source_series(data_sources):
     '''Yield (data source, input set item, series name, start, end) for each time series in a
-    /dataSources summary, skipping entries without parseable dates.'''
+    /dataSources summary, skipping entries without parseable dates. end is the last day the
+    series covers (see _coverage_end).'''
     for ds in data_sources or []:
         for item in ds.get('Items') or []:
             for detail in item.get('Details') or []:
@@ -76,6 +97,7 @@ def _iterate_data_source_series(data_sources):
                 end = _parse_summary_date(ts.get('EndDate'))
                 if start is None or end is None:
                     continue
+                end = _coverage_end(end, ts.get('TimeStep'))
                 yield ds.get('Name'), item.get('Name'), detail.get('Name'), start, end
 
 def period_coverage_issues(data_sources, start, end):
@@ -102,6 +124,17 @@ def common_data_period(data_sources):
         return None, None
     return max(starts), min(ends)
 
+def narrowed_time_period(data_sources, start, end):
+    '''The part of start..end (datetimes) that every input time series covers, as (start, end),
+    or None if that is the whole of start..end, empty, or unknown.'''
+    data_start, data_end = common_data_period(data_sources)
+    if data_start is None or start is None or end is None:
+        return None
+    new_start, new_end = max(start, data_start), min(end, data_end)
+    if new_start > new_end or (new_start, new_end) == (start, end):
+        return None
+    return new_start, new_end
+
 def describe_coverage_issues(issues, data_sources=None, max_series=5):
     '''Human readable summary of period_coverage_issues, grouped by data source.'''
     if not issues:
@@ -123,7 +156,8 @@ def describe_coverage_issues(issues, data_sources=None, max_series=5):
         s, e = common_data_period(data_sources)
         if s is not None and s <= e:
             lines.append(f'  All data sources together cover {s:%Y/%m/%d} to {e:%Y/%m/%d}; '
-                         f'consider --timeperiod {s:%Y/%m/%d}-{e:%Y/%m/%d}')
+                         f'consider --timeperiod {s:%Y/%m/%d}-{e:%Y/%m/%d} '
+                         '(or --autotimeperiod to narrow to it if the run fails)')
     return '\n'.join(lines)
 
 def find_crash_marker(line):
@@ -617,6 +651,7 @@ class SourceExtractor(object):
 
         Returns the list from period_coverage_issues, or None if the check could not be made.
         Never raises: this is diagnostic only.'''
+        self._period_issues = None
         try:
             data_sources = getattr(self,'data_sources',None)
             if data_sources is None:
@@ -691,7 +726,8 @@ class SourceExtractor(object):
             except Exception as e:
                 msg = self._describe_run_failure(e,start,end,ix,len(recording_batches))
                 logger.error(msg)
-                raise SimulationFailedError(msg) from e
+                raise SimulationFailedError(msg,start=start,end=end,batch=ix,
+                                            period_issues=self._period_issues) from e
             self.progress('Simulation done.')
 
             run_summary = self.v.retrieve_run()
@@ -812,6 +848,11 @@ def _arg_parser():
     parser.add_argument('--remote',help='Start Veneer command line with "allow remote connections"',action='store_true',default=False)
     parser.add_argument('-b','--buildpath',help='Path (directory) containing Veneer builds')
     parser.add_argument('--timeperiod',help='Time period for converted model (format yyyy/mm/dd-yyyy/mm/dd)',type=_parse_time_period_arg,default=None)#'2000/01/01-2000/12/31')
+    parser.add_argument('--autotimeperiod',action='store_true',default=False,
+                        help='If a run fails while some input time series do not cover the requested '
+                             '--timeperiod, narrow the period to what every input series covers and '
+                             'run every batch again (once). The period used is recorded in '
+                             f'{RUN_PERIOD_FN}. Note every data source counts, used by the model or not.')
     parser.add_argument('--continue',help='Continue from previos terminated run',action='store_true',default=False)
     parser.add_argument('--startuptimeout',type=float,default=DEFAULT_STARTUP_TIMEOUT,
                         help='Seconds to wait for Veneer to load the project and become ready '
@@ -961,6 +1002,9 @@ def _extract(converter_constructor,model,model_fn,dest_dir,run_args,start_veneer
 
     start_stage = get_progress() if kwargs.get('continue',False) else -1
     if start_stage < 0:
+        # Forget any earlier run's progress, so a --continue after this attempt fails part way
+        # through the configuration doesn't skip to where that earlier run got to
+        write_progress(-1)
         converter.extract_source_config()
         write_progress(0)
     else:
@@ -975,15 +1019,70 @@ def _extract(converter_constructor,model,model_fn,dest_dir,run_args,start_veneer
             v.drop_all_runs()
             converter.v = v
 
-    run_args = run_args or {}
+    run_args = dict(run_args or {})
     time_period = kwargs.get('timeperiod',None)
     if time_period:
-        time_period = [d.split('/') for d in time_period]
-        start,end = [f'{d[2]}/{d[1]}/{d[0]}' for d in time_period]
-        run_args['start']=start
-        run_args['end']=end
-    print('Running with arguments',run_args)
-    converter.extract_source_results(batches=True,start_batch=start_stage,before_batch=between_batches,**run_args)
+        run_args['start'],run_args['end'] = [_run_date(_parse_run_date(d)) for d in time_period]
+    requested = (run_args.get('start'),run_args.get('end'))
+    auto = bool(kwargs.get('autotimeperiod',False))
+    period_fn = os.path.join(dest_dir,RUN_PERIOD_FN)
+
+    narrowed_by = None
+    if start_stage >= 0:
+        # Continuing: keep to a period an earlier attempt narrowed to, so every batch matches
+        earlier = _read_json(period_fn)
+        if earlier and earlier.get('narrowed') and \
+           tuple(earlier.get('requested') or (None,None)) == _iso_period(requested):
+            run_args['start'],run_args['end'] = [_run_date(_parse_run_date(d)) for d in earlier['used']]
+            narrowed_by = earlier.get('reason')
+            logging.info('Continuing with the period %s to %s that an earlier attempt narrowed to',
+                         run_args['start'],run_args['end'])
+
+    while True:
+        _write_run_period(period_fn,requested,(run_args.get('start'),run_args.get('end')),narrowed_by)
+        print('Running with arguments',run_args)
+        try:
+            converter.extract_source_results(batches=True,start_batch=start_stage,before_batch=between_batches,**run_args)
+            return
+        except SimulationFailedError as e:
+            if not auto or narrowed_by is not None or not e.period_issues:
+                raise
+            narrowed = narrowed_time_period(getattr(converter,'data_sources',None),
+                                            _parse_run_date(e.start),_parse_run_date(e.end))
+            if narrowed is None:
+                raise
+            new_start,new_end = [_run_date(d) for d in narrowed]
+            narrowed_by = (f'the run for {e.start} to {e.end} failed (batch {e.batch+1}) and '
+                           f'{len(e.period_issues)} input time series do not cover that period')
+            logger.warning('TIME PERIOD AUTO: %s. Narrowing to %s to %s, the period every input '
+                           'time series covers, and running every batch again.',
+                           narrowed_by,new_start,new_end)
+            run_args['start'],run_args['end'] = new_start,new_end
+            # Every batch again, so all results are for the one period
+            start_stage = 0
+            stop_veneer()
+            converter.v = start_veneer()
+
+def _run_date(d):
+    '''A date as run_model takes it (dd/mm/yyyy).'''
+    return f'{d:%d/%m/%Y}'
+
+def _iso_period(period):
+    return tuple(None if d is None else f'{_parse_run_date(d):%Y-%m-%d}' for d in period)
+
+def _read_json(fn):
+    try:
+        with open(fn,'r') as fp:
+            return json.load(fp)
+    except (OSError,ValueError):
+        return None
+
+def _write_run_period(fn,requested,used,narrowed_by):
+    '''Record the period results are being run for (None: the period set in the project).'''
+    os.makedirs(os.path.dirname(fn),exist_ok=True)
+    with open(fn,'w') as fp:
+        json.dump(dict(requested=_iso_period(requested),used=_iso_period(used),
+                       narrowed=narrowed_by is not None,reason=narrowed_by),fp,indent=2)
 
     # TODO: Delete veneer command line
 
