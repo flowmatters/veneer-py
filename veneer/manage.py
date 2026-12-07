@@ -95,18 +95,29 @@ def interpret_readiness(ready_status, ready_body, root_status=None, root_body=No
     return False
 
 
-def _probe_ready(port, expected_pid=None, host='localhost', timeout=2.0):
+def _probe_ready(port, expected_pid=None, host='localhost', timeout=2.0, port_announced=False):
     """Ask the instance whether it is ready.
 
     When `expected_pid` is given, GET / must report that PID: it guards against declaring an
     instance ready because some *other* Veneer already answers on the port we expected.
+
+    Servers that predate the PID field (eg protocol 20180501) can't be checked that way. For
+    them the port is trusted only when the instance has itself announced it
+    (`port_announced`); otherwise a still-loading instance probing the port it requested would
+    be answered by whichever instance already holds that port.
     """
     import requests
     base = f'http://{host}:{port}'
     try:
         if expected_pid is not None:
             root = requests.get(f'{base}/', timeout=timeout)
-            if not root.ok or root.json().get('PID') != expected_pid:
+            if not root.ok:
+                return False
+            reported_pid = root.json().get('PID')
+            if reported_pid is None:
+                if not port_announced:
+                    return False
+            elif reported_pid != expected_pid:
                 return False
         r = requests.get(f'{base}/ready', timeout=timeout)
         body = r.json() if r.headers.get('content-type', '').startswith('application/json') else None
@@ -1403,7 +1414,8 @@ def start(project_fn=None,n_instances=1,ports=9876,debug=False,remote=False,
                             # cmd.exe (shell=True), so processes[i].pid is not VeneerCmd's; skip the
                             # guard.
                             expected = None if kwargs.get('shell') else processes[i].pid
-                            decided = _probe_ready(actual_ports[i], expected_pid=expected)
+                            decided = _probe_ready(actual_ports[i], expected_pid=expected,
+                                                   port_announced=announced)
                     else:
                         legacy_timeout = (server_started_at[i] is not None
                                           and (_now() - server_started_at[i]) >= LEGACY_GRACE_SECS)

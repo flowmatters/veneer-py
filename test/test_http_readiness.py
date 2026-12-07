@@ -87,6 +87,38 @@ def test_probe_rejects_a_foreign_instance_on_the_port(monkeypatch):
     assert calls == ['http://localhost:9876/']   # stopped at the PID check, never asked /ready
 
 
+def test_probe_accepts_legacy_server_that_reports_no_pid(monkeypatch):
+    # Found live against a 2018-era VeneerCmd (protocol 20180501, Source 4.5): GET / has no
+    # PID field at all, so requiring a matching PID meant start() never saw it as ready and
+    # timed out after startup_timeout. Ownership can't be checked there, so the port is only
+    # trusted once the instance itself has announced it (port_announced=True). Without that,
+    # a still-loading instance probing the REQUESTED port would be answered by a different,
+    # already-running instance there -- found live: 8 parallel jobs all bound to the one
+    # model on 9876.
+    import veneer.manage as m
+
+    class FakeResponse:
+        def __init__(self, status_code, body, json_ct=True):
+            self.status_code = status_code
+            self.ok = status_code < 400
+            self.headers = {'content-type': 'application/json' if json_ct else 'text/html'}
+            self._body = body
+        def json(self):
+            if self._body is None:
+                raise ValueError('not json')
+            return self._body
+
+    legacy_root = {'ProjectFile': None, 'Scenario': 'RC13', 'SourceVersion': '4.5.0.7474', 'Version': 20180501}
+    def fake_get(url, timeout):
+        if url.endswith('/ready'):
+            return FakeResponse(404, None, json_ct=False)
+        return FakeResponse(200, legacy_root)
+    monkeypatch.setattr('requests.get', fake_get)
+    assert m._probe_ready(9876, expected_pid=123, port_announced=True) is True
+    assert m._probe_ready(9876, expected_pid=123) is False
+    assert m._probe_ready(9876, expected_pid=123, port_announced=False) is False
+
+
 def test_probe_falls_back_to_root_when_ready_answers_405(monkeypatch):
     import veneer.manage as m
 
