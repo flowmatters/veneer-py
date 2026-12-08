@@ -4,6 +4,7 @@ except:
     from urllib.parse import quote
 
 import requests
+import threading
 
 import json
 import logging
@@ -271,12 +272,25 @@ class Veneer(object):
             url = url[1:]
         return '%s://%s:%d%s/%s'%(self.protocol,self.host,self.port,self.prefix,url)
 
-    def retrieve_json(self, url, allow_status=None):
+    def _thread_session(self):
+        '''An HTTP session for the calling thread, configured as this client's own (a
+        requests.Session isn't safe to share between threads).'''
+        local = self.__dict__.setdefault('_thread_local', threading.local())
+        session = getattr(local, 'session', None)
+        if session is None:
+            session = requests.Session()
+            session.trust_env = self._session.trust_env
+            session.proxies = dict(self._session.proxies)
+            local.session = session
+        return session
+
+    def retrieve_json(self, url, allow_status=None, session=None):
         '''
         Retrieve data from the Veneer service at the given url path.
 
         url: Path to required resource, relative to the root of the Veneer service.
         allow_status: Optional list of HTTP status codes that should return None instead of raising an exception.
+        session: requests session to use (default: this client's own)
         '''
         # self.url() already applies self.prefix once; don't pre-apply it here too. Harmless
         # with the common prefix='' (''+anything==anything), but doubled the prefix for any
@@ -288,7 +302,7 @@ class Veneer(object):
         if self.protocol == 'file':
             text = open(self.prefix + query_url).read()
         else:
-            resp = self._session.get(self.url(query_url))
+            resp = (session or self._session).get(self.url(query_url))
             if allow_status and resp.status_code in allow_status:
                 return None
             _raise_for_status(resp)
@@ -1178,7 +1192,7 @@ class Veneer(object):
         series, units, dates = _normalise_time_series_response(data,name_fn,None)
         return self._create_timeseries_dataframe(series, dates)
 
-    def retrieve_multiple_time_series(self, run='latest', run_data=None, criteria={}, timestep='daily', name_fn=name_element_variable,use_regexp=True, precision=None, **query_options):
+    def retrieve_multiple_time_series(self, run='latest', run_data=None, criteria={}, timestep='daily', name_fn=name_element_variable,use_regexp=True, precision=None, parallel=1, bulk=False, **query_options):
         """
         Retrieve multiple time series from a run according to some criteria.
 
@@ -1213,6 +1227,14 @@ class Veneer(object):
 
         precision: Optional integer specifying the number of decimal places returned by the server.
 
+        parallel: number of requests to make at once (default 1). Needs a Veneer that serves
+        requests concurrently and correctly (protocol 20261104 or later; older builds can return the
+        wrong series under concurrent requests). The result is the same either way.
+
+        bulk: fetch daily series many at a time, with wildcard requests for every location of an
+        element and variable, split into date windows (default False; needs protocol 20261104 or
+        later). Much faster than a request per series; the result is the same.
+
         Additional keyword arguments are appended to the time series URL as query string parameters,
         allowing forward-compatibility with new server-side options. Values of None are skipped.
         """
@@ -1241,16 +1263,48 @@ class Veneer(object):
 
         units_store = {}
         dates = None
-        for result in run_data['Results']:
-            res = result.copy()
-            if not self.result_matches_criteria(result, criteria,use_regexp):
-              continue
+        matching = [result for result in run_data['Results']
+                    if self.result_matches_criteria(result, criteria, use_regexp)]
 
-            d = self.retrieve_json(result['TimeSeriesUrl'] + suffix)
-            res.update(d)
-            data, units, dates = _normalise_time_series_response(res, name_column, dates)
-            retrieved.update(data)
-            units_store.update(units)
+        bulk_values, bulk_dates = {}, None
+        if bulk and suffix == '' and len(matching) > 1:
+            bulk_values, bulk_dates = self._retrieve_bulk(matching, parallel)
+        if bulk_values:
+            dates = bulk_dates
+        pending = [r for r in matching if r['TimeSeriesUrl'] not in bulk_values]
+
+        def fetch(result):
+            return self.retrieve_json(result['TimeSeriesUrl'] + suffix,
+                                      session=self._thread_session() if parallel > 1 else None)
+
+        if parallel > 1 and len(pending) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            executor = ThreadPoolExecutor(max_workers=parallel)
+            responses = executor.map(fetch, pending)  # In order, as they arrive
+        else:
+            executor = None
+            responses = map(fetch, pending)
+        try:
+            for result in matching:
+                res = result.copy()
+                if result['TimeSeriesUrl'] in bulk_values:
+                    # As a request for this series alone gives it, without building its events
+                    name, units, values = bulk_values[result['TimeSeriesUrl']]
+                    res['Name'] = name
+                    res['Units'] = units
+                    col_name = name_column(res)
+                    retrieved[col_name] = values
+                    units_store[col_name] = units
+                    continue
+                d = next(responses)
+                res.update(d)
+                data, units, dates = _normalise_time_series_response(res, name_column, dates)
+                retrieved.update(data)
+                units_store.update(units)
+        finally:
+            bulk_values.clear()
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
 
         result = self._create_timeseries_dataframe(retrieved,dates)
         # Frame-level attrs: result[col].attrs writes to a temporary Series.
@@ -1260,6 +1314,70 @@ class Veneer(object):
             return timestep(result)
 
         return result
+
+    # Values per wildcard request in _retrieve_bulk (~20 bytes of JSON each)
+    BULK_VALUES_PER_REQUEST = 4_000_000
+
+    def _retrieve_bulk(self, matching, parallel=1):
+        '''({TimeSeriesUrl: (name, units, values)}, dates) for the run results in matching,
+        fetched with wildcard requests: one per element and variable, for all locations, in date
+        windows. Results that can't be fetched this way are left out, for the caller to fetch one
+        at a time.'''
+        from collections import OrderedDict
+        from concurrent.futures import ThreadPoolExecutor
+        groups = OrderedDict()
+        for result in matching:
+            url = result['TimeSeriesUrl']
+            m = re.match(r'^(/runs/[^/]+/location/)[^/]+(/element/[^/]+/variable/[^/]+)$', url)
+            if m:
+                groups.setdefault(m.group(1) + '__all__' + m.group(2), set()).add(url)
+        if not groups:
+            return {}, None
+        # The run's period, from one series' header
+        head = self.retrieve_json(matching[0]['TimeSeriesUrl'] + '?content=headers')
+        head = head['TimeSeries'][0]
+        start, end = parse_veneer_date(head['StartDate']), parse_veneer_date(head['EndDate'])
+        if head.get('TimeStep') != 'Daily':
+            return {}, None
+        days = (end - start).days + 1
+
+        requests_ = []
+        for group_url, urls in groups.items():
+            window = min(max(self.BULK_VALUES_PER_REQUEST // len(urls), 31), days)
+            ws = start
+            while ws <= end:
+                we = min(ws + timedelta(days=window - 1), end)
+                requests_.append((group_url, ws, we))
+                ws = we + timedelta(days=1)
+
+        def fetch(req):
+            group_url, ws, we = req
+            resp = self.retrieve_json(f'{group_url}?from={ws:%Y-%m-%d}&to={we:%Y-%m-%d}&content=full',
+                                      session=self._thread_session() if parallel > 1 else None)
+            wanted = groups[group_url]
+            return ws, {ts['SingleURL']: ts for ts in resp.get('TimeSeries', []) if ts.get('SingleURL') in wanted}
+
+        pieces = {}  # url -> [(window start, ts)]
+        if parallel > 1 and len(requests_) > 1:
+            with ThreadPoolExecutor(max_workers=parallel) as executor:
+                fetched = list(executor.map(fetch, requests_))
+        else:
+            fetched = [fetch(r) for r in requests_]
+        for ws, found in fetched:
+            for url, ts in found.items():
+                pieces.setdefault(url, []).append((ws, ts))
+
+        del fetched
+        dates = list(pd.date_range(start, end, freq='D').to_pydatetime())
+        result = {}
+        for url in list(pieces):
+            parts = sorted(pieces.pop(url), key=lambda p: p[0])
+            values = [v for _, ts in parts for v in ts['Values']]
+            if len(values) != days:
+                continue  # Not as expected: fetch it alone
+            first = parts[0][1]
+            result[url] = (first.get('Name'), first.get('Units'), values)
+        return result, dates
 
     def summarise_timeseries(self,
                              column_attr,

@@ -16,6 +16,7 @@ import logging
 
 from veneer.manage import VENEER_EXE_FN, create_command_line, kill_all_now
 import veneer.manage as manage
+import veneer.recorder_batching as rb
 logger = logging.getLogger(__name__)
 
 # Lines that legacy VeneerCmd builds print when the server thread dies mid-run (eg when a
@@ -48,6 +49,15 @@ class SimulationFailedError(RuntimeError):
 
 # Written to the extraction folder: the period the results were run for, and how it was chosen
 RUN_PERIOD_FN = 'run_period.json'
+# Written to the extraction folder: which recorder groups each run (batch) records
+RECORDER_BATCHES_FN = 'recorder_batches.json'
+# Results retrieval: requests made at once
+DEFAULT_RETRIEVAL_THREADS = 8
+# Veneer protocol from which results are retrieved in bulk and concurrently. Older builds (eg
+# 20220601) can return the wrong series when requests overlap.
+CONCURRENT_RETRIEVAL_PROTOCOL = 20261104
+# Memory assumed for the loaded model when Veneer's can't be measured (eg connecting by --port)
+DEFAULT_MODEL_MEMORY_GB = 32
 
 def _parse_run_date(txt):
     '''Parse a run start/end date as passed to run_model (dd/mm/yyyy) or as given on the
@@ -252,6 +262,9 @@ STANDARD_SOURCE_VARIABLES=[
     'Slow Flow',
     'Total Flow'
 ]
+# FU based variables whose recorders exclude the constituent series that also match them
+FU_FLOW_VARIABLES=['Quick Flow','Slow Flow','Total Flow']
+
 SOURCE_STORAGE_VARIABLES=[
     'Storage Volume',
     'Water Surface Area',
@@ -298,6 +311,12 @@ class SourceExtractor(object):
         # detected), used to explain simulation failures.
         self.veneer_state = {}
         self._period_issues = None
+        # Set by extract() (see _plan_batches): bytes each run may use, and the file of series
+        # counts per recorder group for this model
+        self.memory_budget = None
+        self.recorder_costs_fn = None
+        # Time series requested from Veneer at once when retrieving results
+        self.retrieval_threads = DEFAULT_RETRIEVAL_THREADS
 
     def _ensure(self):
         if not os.path.exists(self.current_dest):
@@ -624,7 +643,14 @@ class SourceExtractor(object):
         for sse in STANDARD_SOURCE_ELEMENTS:
             recorders.append([{'recorder':{'RecordingElement':sse},'retriever':{'RecordingVariable':sse},'label':sse.replace(' ','_').lower()}])
         for ssv in STANDARD_SOURCE_VARIABLES:
-            recorders.append([{'recorder':{'RecordingVariable':ssv},'label':ssv.replace(' ','_')}])
+            rec = {'recorder':{'RecordingVariable':ssv},'label':ssv.replace(' ','_')}
+            if ssv in FU_FLOW_VARIABLES:
+                # The variable matches by substring, so it also records every constituent's series
+                # mentioning it (eg Constituents@N_DIN@Quick Flow Mass, ...@Quick Flow Load Out):
+                # ~23 for each runoff series wanted. Only the runoff series are retrieved.
+                rec['exclude'] = [{'RecordingElement':'Constituents','RecordingVariable':ssv}]
+                rec['key'] = rec['label'] + '[no constituents]'
+            recorders.append([rec])
         recorders.append([{'recorder':{'RecordingVariable':sv},'label':sv.replace(' ','_').lower()} for sv in SOURCE_STORAGE_VARIABLES])
 
         constituents = self.v.model.get_constituents()
@@ -697,6 +723,107 @@ class SourceExtractor(object):
             lines.append(f'Full Veneer output: {state["log_path"]}')
         return '\n'.join(lines)
 
+    def _retrieval_options(self):
+        '''How to retrieve results from this Veneer: many series per request, several requests at
+        once, from a Veneer known to serve that correctly; otherwise a series at a time.'''
+        try:
+            version = int(self.v.retrieve_json('/').get('Version') or 0)
+        except Exception:
+            version = 0
+        if version != getattr(self,'_retrieval_version',None):
+            self._retrieval_version = version
+            if version >= CONCURRENT_RETRIEVAL_PROTOCOL:
+                self.progress(f'Veneer protocol {version}: retrieving results in bulk, '
+                              f'{self.retrieval_threads} requests at a time')
+            else:
+                self.progress(f'Veneer protocol {version} (before {CONCURRENT_RETRIEVAL_PROTOCOL}): '
+                              'retrieving results a series at a time')
+        if version >= CONCURRENT_RETRIEVAL_PROTOCOL:
+            return dict(parallel=self.retrieval_threads,bulk=True)
+        return dict(parallel=1,bulk=False)
+
+    def _run_days(self,start,end):
+        '''Days simulated, for estimating memory. Unknown (the project's own period): 50 years.'''
+        try:
+            return (_parse_run_date(end) - _parse_run_date(start)).days + 1
+        except (TypeError,ValueError):
+            return 50*366
+
+    def _veneer_memory(self):
+        pid = (self.veneer_state or {}).get('pid')
+        return rb.process_memory_bytes(pid) if pid else (None,None)
+
+    def _plan_batches(self,groups,start,end,start_batch):
+        '''Batches of recorder groups to run, and the group keys in each.
+
+        With a memory budget (self.memory_budget, bytes) and counts of the series each group
+        records (self.recorder_costs_fn), as many groups as fit go in each run. Otherwise, or for
+        groups with no count yet, one group per run.
+
+        The plan is saved (RECORDER_BATCHES_FN). Continuing (start_batch > 0), the saved plan's
+        batches before start_batch are kept, as progress counts them, and the rest re-planned.
+        A run started before plans were saved continues one group per run.'''
+        by_key = {rb.group_key(g):g for g in groups}
+        plan_fn = os.path.join(self.dest,RECORDER_BATCHES_FN)
+        saved = _read_json(plan_fn) if start_batch > 0 else None
+        if start_batch > 0 and not saved:
+            self.progress('No saved batch plan: continuing with one recorder group per run')
+            return groups,[[k] for k in by_key]
+
+        done = [list(keys) for keys in (saved or {}).get('batches',[])[:start_batch]]
+        done_keys = {k for keys in done for k in keys}
+        remaining = [g for k,g in by_key.items() if k not in done_keys]
+
+        costs = rb.read_costs(self.recorder_costs_fn) if self.recorder_costs_fn else {}
+        budget = self.memory_budget
+        days = self._run_days(start,end)
+        if budget:
+            base,_ = self._veneer_memory()
+            if base is None:
+                base = DEFAULT_MODEL_MEMORY_GB * rb.GB
+                self.progress(f'Veneer\'s memory use is unknown: allowing {DEFAULT_MODEL_MEMORY_GB} GB for the model')
+            capacity = rb.series_capacity(budget,base,days)
+            self.progress(f'Memory budget {budget/rb.GB:.0f} GB per run; the loaded model uses '
+                          f'{base/rb.GB:.1f} GB, leaving room to record {capacity:,} series over {days:,} days')
+            plan = rb.plan_batches(remaining,costs,capacity)
+            for _,keys,series in plan:
+                if series is not None and series > capacity:
+                    self.progress(f'WARNING: {keys[0]} alone records ~{series:,} series, more than the budget '
+                                  f'allows; running it alone, needing ~'
+                                  f'{rb.estimated_bytes(series,base,days)/rb.GB:.0f} GB')
+        else:
+            plan = [(g,[rb.group_key(g)],costs.get(rb.group_key(g))) for g in remaining]
+
+        unknown = [keys[0] for _,keys,series in plan if series is None]
+        if budget and unknown:
+            self.progress(f'{len(unknown)} recorder group(s) not run on this model before, so run alone: '
+                          + ', '.join(unknown))
+        batches = [[r for k in keys for r in by_key[k]] for keys in done] + [b for b,_,_ in plan]
+        keys = done + [k for _,k,_ in plan]
+        estimates = [None]*len(done) + [s for _,_,s in plan]
+        for ix in range(len(done),len(batches)):
+            est = '' if estimates[ix] is None else \
+                f', ~{estimates[ix]:,} series, ~{rb.estimated_bytes(estimates[ix],0,days)/rb.GB:.0f} GB recording'
+            self.progress(f'Batch {ix+1} of {len(batches)}: {len(keys[ix])} group(s){est}')
+        os.makedirs(self.dest,exist_ok=True)
+        with open(plan_fn,'w') as fp:
+            json.dump(dict(batches=keys,estimated_series=estimates,days=days,
+                           memory_budget_gb=budget and budget/rb.GB),fp,indent=1)
+        return batches,keys
+
+    def _record_batch_cost(self,keys,series,days):
+        '''Note how many series a run recorded (for planning later runs) and how its memory
+        compared with the estimate. Never raises.'''
+        try:
+            if self.recorder_costs_fn:
+                rb.update_costs(self.recorder_costs_fn,keys,series)
+            current,peak = self._veneer_memory()
+            if peak:
+                self.progress(f'Veneer memory: {current/rb.GB:.1f} GB now, {peak/rb.GB:.1f} GB at peak; '
+                              f'{series:,} series over {days:,} days is {rb.estimated_bytes(series,0,days)/rb.GB:.1f} GB')
+        except Exception:
+            logger.warning('Could not record the series this run recorded',exc_info=True)
+
     def extract_source_results(self,start=None,end=None,batches=False,start_batch=0,before_batch=_BEFORE_BATCH_NOP,**kwargs):
         self.current_dest = self.results
         self._ensure()
@@ -704,8 +831,13 @@ class SourceExtractor(object):
         self.check_time_period(start,end)
 
         recording_batches = self._get_recorder_batches()
+        batch_keys = [[rb.group_key(g)] for g in recording_batches]
         if not batches:
             recording_batches = [[item for sublist in recording_batches for item in sublist]]
+            batch_keys = [[k for ks in batch_keys for k in ks]]
+        else:
+            recording_batches,batch_keys = self._plan_batches(recording_batches,start,end,start_batch)
+        days = self._run_days(start,end)
         for ix,batch in enumerate(recording_batches):
             if ix<start_batch:
                 self.progress(f'Skipping batch {ix} for incremental run')
@@ -718,6 +850,12 @@ class SourceExtractor(object):
 
             recorders = [r['recorder'] for r in batch]        
             self.v.configure_recording(enable=recorders,disable=[{}])
+            exclusions = [x for r in batch for x in r.get('exclude',[])]
+            if exclusions:
+                # Veneer applies the disables first, so recorders without exclusions get back
+                # anything another recorder's exclusions took (eg Constituents@..@Total Flow Mass)
+                self.v.configure_recording(enable=[r['recorder'] for r in batch if not r.get('exclude')],
+                                           disable=exclusions)
 
             self.v.model.simulation.configure_assurance_rule(level='Warning',category='Data Sources')
 
@@ -733,6 +871,7 @@ class SourceExtractor(object):
             run_summary = self.v.retrieve_run()
             results_df = run_summary['Results'].as_dataframe()
             self.progress('Got %d results'%len(results_df))
+            self._record_batch_cost(batch_keys[ix],len(results_df),days)
 
             for r in batch:
                 retriever = r.get('retriever',r['recorder'])
@@ -740,7 +879,8 @@ class SourceExtractor(object):
                 rv = retriever.get('RecordingVariable','')
                 if rv.endswith(' Flow') or r['label'].endswith('generation'):
                     name_fn = veneer.name_for_fu_and_sc
-                ts_results = self.v.retrieve_multiple_time_series(run_data=run_summary,criteria=retriever,name_fn=name_fn)
+                ts_results = self.v.retrieve_multiple_time_series(run_data=run_summary,criteria=retriever,name_fn=name_fn,
+                                                                  **self._retrieval_options())
                 self.write_csv(r['label'],ts_results)
 
             # self.write_csv('results',results_df)
@@ -853,6 +993,17 @@ def _arg_parser():
                              '--timeperiod, narrow the period to what every input series covers and '
                              'run every batch again (once). The period used is recorded in '
                              f'{RUN_PERIOD_FN}. Note every data source counts, used by the model or not.')
+    parser.add_argument('--memorybudget',type=float,default=None,metavar='GB',
+                        help='Memory (GB) each simulation run may use. With it, as many groups of recorders '
+                             'are recorded per run as fit, using counts of the series each records '
+                             '(see --recordercosts); without it, one group per run.')
+    parser.add_argument('--recordercosts',metavar='DIR',default=None,
+                        help='Folder of <model>.json files counting the series each group of recorders '
+                             'records, kept up to date by each run (default: recorder_costs beside the '
+                             'model\'s extraction folder)')
+    parser.add_argument('--retrievalthreads',type=int,default=DEFAULT_RETRIEVAL_THREADS,metavar='N',
+                        help=f'Requests to make of Veneer at once when retrieving results, with Veneer protocol '
+                             f'{CONCURRENT_RETRIEVAL_PROTOCOL} or later (default {DEFAULT_RETRIEVAL_THREADS})')
     parser.add_argument('--continue',help='Continue from previos terminated run',action='store_true',default=False)
     parser.add_argument('--startuptimeout',type=float,default=DEFAULT_STARTUP_TIMEOUT,
                         help='Seconds to wait for Veneer to load the project and become ready '
@@ -930,6 +1081,7 @@ def _get_veneer(model_fn,port,veneerpath,sourceversion,buildpath,plugins,log_dir
                                            startup_timeout=startup_timeout)
         process = proc[0]
         process_details['process'] = process
+        state['pid'] = process.pid
         log_path = log_paths[0]
         if log_path:
             state['log_path'] = log_path
@@ -999,6 +1151,11 @@ def _extract(converter_constructor,model,model_fn,dest_dir,run_args,start_veneer
                                     dest_dir,
                                     progress=logging.info)
     converter.veneer_state = veneer_state
+    budget = kwargs.get('memorybudget')
+    converter.memory_budget = float(budget)*rb.GB if budget else None
+    costs_dir = kwargs.get('recordercosts') or os.path.join(os.path.dirname(os.path.abspath(dest_dir)),'recorder_costs')
+    converter.recorder_costs_fn = os.path.join(costs_dir,model+'.json')
+    converter.retrieval_threads = int(kwargs.get('retrievalthreads') or DEFAULT_RETRIEVAL_THREADS)
 
     start_stage = get_progress() if kwargs.get('continue',False) else -1
     if start_stage < 0:
