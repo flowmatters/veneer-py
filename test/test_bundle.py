@@ -10,7 +10,9 @@ import hashlib
 import io
 import json
 import re
+import sys
 import tempfile
+import types
 import zipfile
 from datetime import datetime
 from urllib.parse import unquote
@@ -19,8 +21,9 @@ import pandas as pd
 import pytest
 
 import veneer
+import veneer.bundle
 import veneer.manage
-from veneer.bundle import BundleError, BundleExtractor, clear_leftover_uses, main, write_bundle
+from veneer.bundle import BundleError, BundleExtractor, main, write_bundle
 from veneer.server_side import VeneerNetworkElementActions
 from veneer.utils import simplify_response
 
@@ -179,9 +182,7 @@ class StubModel:
     def _safe_run(self, script):
         self.scripts.append(script)
         result = None
-        if 'RemoveUsage' in script:
-            result = _response(self.stub.leftovers)
-        elif 'AutoExport' in script:
+        if 'AutoExport' in script:
             self.stub.events.append('stop saving results')
             result = _response(self.stub.still_saving)
         elif 'Usages' in script:
@@ -242,7 +243,6 @@ class StubVeneer:
         self.analysis = ('RiverSystem.MultiRunning.SingleConfiguration', 'Single analysis')
         self.end_date = '2007-01-03'
         self.timestep_seconds = 86400.0
-        self.leftovers = []
         self.still_saving = []
         self.events = []
         self.run_status = 'RunSuccess'
@@ -891,28 +891,173 @@ def test_scripts_name_series_with_their_folders(stub, tmp_path):
     assert 'path_of(group)' in script and 'folder.Parent' in script
 
 
-def _leftover(element, prop, name='rain/rain', what='time series'):
-    return [what, 'gone', -1, element, prop, name, True, name]
+def _leftover(element, prop, name='rain/rain', what='time series', identifier=None):
+    return [what, 'replaced', -1, element, prop, name, True, identifier or name]
 
 
-def test_uses_left_by_replaced_models_stop_the_export(stub, tmp_path):
+def test_uses_left_by_replaced_models_are_not_exported_with_a_warning(stub, tmp_path, caplog):
     stub.other_uses = [_leftover('unit %d' % i, 'pet') for i in range(200)] + [
-        _leftover('old model', 'k', '$f', 'function')]
-    with pytest.raises(BundleError) as e:
+        _leftover('old model', 'k', '$f', 'function'), _leftover('old model', 'pet', identifier='another')]
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
         extract(stub, tmp_path)
-    message = str(e.value)
-    assert '200 uses of time series rain/rain' in message and 'pet of unit 0' in message
-    assert '1 use of function $f' in message and 'k of old model' in message
-    assert 'no longer in the model' in message and 'clear_leftover_uses' in message
-    assert 'unit 150' not in message                # summarised, not listed one by one
-    assert "doesn't cover" not in message
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 3                        # one for each series or function
+    assert all('left over from models that have been replaced; not exported' in m for m in messages)
+    assert '200 uses of time series rain/rain' in messages[0]
+    assert 'pet of unit 0, pet of unit 1, pet of unit 2, ...' in messages[0] and 'unit 3' not in messages[0]
+    assert '1 use of function $f' in messages[1] and 'k of old model' in messages[1]
+    assert (tmp_path/'run_config.json').exists()
 
 
-def test_leftover_uses_are_cleared_only_on_request(stub, tmp_path):
-    stub.leftovers = ['Rainfall of old model: rain/rain']
-    extract(stub, tmp_path)
-    assert not any('RemoveUsage' in s for s in stub.model.scripts)
-    assert clear_leftover_uses(stub) == ['Rainfall of old model: rain/rain']
+def test_leftovers_do_not_hide_other_problems(stub, tmp_path):
+    stub.other_uses = [_leftover('old model', 'pet'), ['function', 'other', -1, 'node Weir', 'Level', '$g', True]]
+    with pytest.raises(BundleError, match='1 problem.*Level of node Weir') as e:
+        extract(stub, tmp_path)
+    assert 'old model' not in str(e.value)
+
+
+def test_nothing_changes_or_advises_changing_the_uses_in_a_project():
+    text = open(veneer.bundle.__file__, encoding='utf-8').read()
+    assert 'RemoveUsage' not in text and 'clear_leftover' not in text
+
+
+# The script that says which object each use is on, run here on stand-ins for Source's objects
+
+class SourceObject:
+    type_name = None
+
+    def __init__(self, type_name=None, **attributes):
+        self.type_name = type_name or self.type_name
+        self.__dict__.update(attributes)
+
+    def GetType(self):
+        return SourceObject(FullName=self.type_name)
+
+
+class Runoff(SourceObject):
+    type_name = 'TIME.Models.RainfallRunoff.SimHyd.SimHydCs'
+
+
+class Routing(SourceObject):
+    type_name = 'RiverSystem.Flow.StorageRouting'
+
+
+class NodeModel(SourceObject):
+    type_name = 'RiverSystem.Nodes.Confluence.ConfluenceNodeModel'
+
+
+class Gauge(NodeModel):
+    type_name = 'RiverSystem.Nodes.Gauge.GaugeNodeModel'
+
+
+class SourceScenario:
+    """One catchment, functional unit and link, and two nodes."""
+
+    def __init__(self):
+        self.unit = SourceObject('RiverSystem.Catchments.StandardFunctionalUnit', rainfallRunoffModel=Runoff(),
+                                 definition=SourceObject(Name='Forest'))
+        self.catchment = SourceObject('RiverSystem.Catchments.Catchment', DisplayName='A', CatchmentModels=[],
+                                      FunctionalUnits=[self.unit])
+        self.link = SourceObject('RiverSystem.Link', DisplayName='link 1', FlowRouting=Routing())
+        self.nodes = [SourceObject('RiverSystem.Node', Name=n, NodeModel=m, FlowPartitioning=None)
+                      for n, m in (('Top', NodeModel()), ('Outlet', Gauge()))]
+        self.elements = []
+
+    def owner(self, target, monkeypatch, name=None):
+        """What the script says of a use of a time series on target."""
+        def module(path, **contents):
+            m = types.ModuleType(path)
+            m.__dict__.update(contents)
+            monkeypatch.setitem(sys.modules, path, m)
+            return m
+        # import A.B.C as C takes C from sys.modules, or as an attribute of A.B
+        gauges = module('RiverSystem.Nodes.Gauge', GaugeNodeModel=Gauge, __path__=[])
+        nodes = module('RiverSystem.Nodes', Gauge=gauges, __path__=[])
+        module('RiverSystem', AbstractFlowRouting=Routing, NodeModel=NodeModel, Nodes=nodes, __path__=[])
+        models = module('TIME.Models', RainfallRunoffModel=Runoff, __path__=[])
+        module('TIME', Models=models, __path__=[])
+        for path, value in (('RiverSystem.AbstractFlowRouting', Routing), ('RiverSystem.NodeModel', NodeModel),
+                            ('RiverSystem.Nodes.Gauge.GaugeNodeModel', Gauge), ('TIME.Models.RainfallRunoffModel', Runoff)):
+            monkeypatch.setitem(sys.modules, path, value)
+
+        network = SourceObject(
+            Nodes=self.nodes, Links=[self.link], Catchments=[self.catchment],
+            FunctionManager=SourceObject(Variables=[]), ConstituentsManagement=SourceObject(Elements=self.elements))
+        variables = {'scenario': SourceObject(Network=network)}
+        exec(veneer.bundle.OWNERS_SCRIPT, variables)
+        return variables['find_owner'](SourceObject(Name=name, ReflectedItem=SourceObject(TargetObject=target)))
+
+
+@pytest.fixture
+def scenario():
+    return SourceScenario()
+
+
+def test_uses_on_the_model_have_an_owner(scenario, monkeypatch):
+    assert scenario.owner(scenario.unit.rainfallRunoffModel, monkeypatch) == ['runoff', 0, 'A / Forest']
+    assert scenario.owner(scenario.link.FlowRouting, monkeypatch) == ['routing', 0, 'link 1']
+    assert scenario.owner(scenario.link, monkeypatch) == ['link', 0, 'link 1']
+    assert scenario.owner(scenario.nodes[1].NodeModel, monkeypatch) == ['gauge', 1, 'node Outlet']
+    assert scenario.owner(scenario.nodes[0].NodeModel, monkeypatch) == ['other', -1, 'node Top']
+
+
+@pytest.mark.parametrize('model', [Runoff, Routing])
+def test_a_model_no_element_has_was_replaced(scenario, monkeypatch, model):
+    assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain') == ['replaced', -1, 'A - Forest:Rain']
+    assert scenario.owner(model('Plugin.Model'), monkeypatch)[0] == 'replaced'
+
+
+@pytest.mark.parametrize('target', [NodeModel(), Gauge(), SourceObject('Some.Thing')])
+def test_any_other_object_no_element_has_is_not_called_replaced(scenario, monkeypatch, target):
+    kind, position, name = scenario.owner(target, monkeypatch)
+    assert (kind, position) == ('other', -1) and target.type_name in name
+
+
+def _weir(routing=None):
+    reach = SourceObject('RiverSystem.WeirUpstreamReach', FlowRouting=routing or Routing())
+    return NodeModel('RiverSystem.Nodes.WeirNodeModel', UpstreamReach=reach)
+
+
+def test_the_reach_upstream_of_a_weir_is_part_of_the_model(scenario, monkeypatch):
+    weir = scenario.nodes[0].NodeModel = _weir()
+    for target in (weir.UpstreamReach, weir.UpstreamReach.FlowRouting):
+        kind, _, name = scenario.owner(target, monkeypatch)
+        assert kind == 'other' and 'node Top' in name
+    assert scenario.owner(Routing(), monkeypatch)[0] == 'replaced'
+
+
+def _change(*path):
+    def change(scenario):
+        target = scenario
+        for name in path[:-1]:
+            target = target[name] if isinstance(name, int) else getattr(target, name)
+        target.type_name = 'Plugin.' + path[-1]
+    return change
+
+
+@pytest.mark.parametrize('change', [
+    _change('unit', 'Unit'), _change('link', 'Link'), _change('nodes', 0, 'Node'), _change('catchment', 'Catchment'),
+    _change('nodes', 0, 'NodeModel', 'Weir'), _change('link', 'FlowRouting', 'Wrapper'),
+    _change('unit', 'rainfallRunoffModel', 'Wrapper'),
+    lambda s: setattr(s.nodes[0], 'NodeModel', _weir(Routing('Plugin.Wrapper'))),
+    lambda s: setattr(s.nodes[0], 'FlowPartitioning', SourceObject('Plugin.Partitioning')),
+    lambda s: s.catchment.CatchmentModels.append(SourceObject('Plugin.CatchmentModel'))])
+@pytest.mark.parametrize('model', [Runoff, Routing])
+def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, monkeypatch, change, model):
+    change(scenario)
+    kind, _, name = scenario.owner(model(), monkeypatch, 'A - Forest:Rain')
+    assert kind == 'other' and 'A - Forest:Rain' in name and 'Plugin.' in name
+
+
+def test_a_runoff_model_a_generation_model_uses_is_not_called_replaced(scenario, monkeypatch):
+    runoff = Runoff()
+    generation = SourceObject(GenerationModel=SourceObject(RainfallRunoffModel=runoff))
+    models = SourceObject(ConstituentSources=[generation], Constituent=SourceObject(Name='TSS'))
+    unit = SourceObject(ConstituentModels=[models], DisplayName='Forest')
+    scenario.elements = [SourceObject(DisplayName='A', FunctionalUnitData=[unit])]
+    assert scenario.owner(runoff, monkeypatch)[0] == 'other'
+    generation.GenerationModel.RainfallRunoffModel = scenario.unit.rainfallRunoffModel
+    assert scenario.owner(scenario.unit.rainfallRunoffModel, monkeypatch)[0] == 'runoff'
 
 
 # --- Analysis type
@@ -1060,12 +1205,20 @@ def test_a_run_that_reports_success_without_results_fails(stub, tmp_path, result
 
 
 @pytest.mark.parametrize('change', [
-    {'run_status': 'RunFailed'}, {'end_date': '2007-01-04'}, {'result_units': 'ML'},
+    {'run_status': 'RunFailed'}, {'run_status': None}, {'run_status': ''}, {'end_date': '2007-01-04'}, {'result_units': 'ML'},
     {'results': [('link 1', 'Downstream Flow Volume', [1.0, float('nan'), 1.0])]}])
 def test_incomplete_or_unexpected_results_fail(stub, tmp_path, change):
     for name, value in change.items():
         setattr(stub, name, value)
     with pytest.raises(BundleError):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_run_without_a_status_fails(stub, tmp_path):
+    retrieve = stub.retrieve_run
+    stub.retrieve_run = lambda: {'Results': retrieve()['Results']}
+    with pytest.raises(BundleError, match='status'):
         write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
     assert not list(tmp_path.iterdir())
 
@@ -1121,7 +1274,10 @@ def test_private_text_anywhere_stops_the_export(stub, tmp_path, text):
     'D\\data\\rain.csv', 'E/data/rain.csv', '/dataSources/E/data/north/rain.txt/Dry/rain',
     # Paths made into names: Source replaces \ and . with _, and Veneer leaves out :
     'C_Users_STUB_USER_rain_csv', 'c_users_stub_user', 'C-Users-STUB-USER-rain', 'C__Users__STUB_USER__rain',
-    'E_work_STUB_USER_rain_csv', 'home_STUB_USER_rain',
+    'E_work_STUB_USER_rain_csv', 'home_STUB_USER_rain', 'D_data_STUB_USER', 'D_data_north_STUB_USER',
+    # Someone else's folder
+    'C_Users_other_rain_csv', 'C-Users-other', 'c_users_other', 'C/Users/other/rain', 'C:_Users_Public_rain_csv',
+    'C_Documents and Settings_other_rain_csv', 'C_Documents_and_Settings_other', 'C%2FUsers%2Fother%2Frain',
     'D_Flow Models_Trial 2_rain_csv', 'D_Flow_Models_Trial_2', 'C:_Program Files_Source_Veneer_exe'])
 def test_private_text_in_other_forms_stops_the_export(stub, tmp_path, text):
     stub.set_param('A', 'note', text)
@@ -1152,7 +1308,8 @@ def test_private_text_in_the_model_name_stops_the_export(stub, tmp_path):
 
 
 @pytest.mark.parametrize('user, text', [
-    ('sam', 'Sam Creek'), ('sam', 'Sam_Creek_rain'), ('sam', 'D_sample_rain_csv'), ('sam', 'C_Users_samantha_x'),
+    ('sam', 'Sam Creek'), ('sam', 'Sam_Creek_rain'), ('sam', 'D_sample_rain_csv'), ('sam', 'D_data_samantha'), ('sam', 'Q_Sam'),
+    ('sam', 'C_Users'), ('sam', 'Water_Users_North'), ('sam', 'Site C Users group'),
     ('al', 'InitialStoredMass/total'), ('ed', 'A - Ed Creek'), ('mo', 'Upper/Mo Creek'), ('', 'a/b'), (None, 'a_b'),
     ('sam', 'mm/day'), ('sam', 'C/N ratio'), ('sam', 'm/s/km 2.5'), ('sam', 'a.b/c.d/Default'), ('sam', 'http://example.org/x'), ('sam', 'Trial 2'), ('sam', 'Flow Models')])
 def test_ordinary_names_are_fine(stub, tmp_path, user, text):

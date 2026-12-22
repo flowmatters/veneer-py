@@ -56,15 +56,35 @@ DEFAULT_PORT = 9876
 # Defines find_owner(object): [kind, position among the functional units or links, name].
 #
 # The kind is runoff, routing or link for the objects the exported tables cover, and gauge for
-# a gauge's model (positioned among the nodes). It is gone for a model that no functional unit,
-# link or node has any more: replacing a model can leave its time series and functions recorded
-# in Source. It is other for everything else, whose elements are looked up only to name them.
+# a gauge's model (positioned among the nodes). It is other for everything else, whose elements
+# are looked up only to name them.
+#
+# Replacing a model can leave its time series and functions recorded in Source. The kind is
+# replaced for a runoff or link routing model that nothing in the scenario has any more. That can
+# only be said if everything that could have one was looked at, so it depends on every element
+# and model being of a type listed here: these hold no such model except where the script looks.
+# Any other type, eg from a plugin, makes the kind other.
 OWNERS_SCRIPT = '''
 import RiverSystem.AbstractFlowRouting as AbstractFlowRouting
-import RiverSystem.NodeModel as NodeModel
 import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
 import TIME.Models.RainfallRunoffModel as RainfallRunoffModel
 owners = {}
+unknown = []
+
+def check(target, *known):
+    if target is not None and target.GetType().FullName not in known:
+        unknown.append(target.GetType().FullName)
+
+def check_runoff(model):
+    check(model, 'TIME.Models.RainfallRunoff.SimHyd.SimHydCs', 'TIME.Models.RainfallRunoff.GR4J.GR4J',
+          'TIME.Models.RainfallRunoff.Sacramento.Sacramento', 'TIME.Models.RainfallRunoff.AWBM.AWBM',
+          'TIME.Models.RainfallRunoff.SURM.MusicRR',
+          'RiverSystem.Catchments.Models.RainfallRunoffModels.NullRainfallModel',
+          'RiverSystem.Catchments.Models.RainfallRunoffModels.ObservedRunoffModel')
+
+def check_routing(model):
+    check(model, 'RiverSystem.Flow.StorageRouting', 'RiverSystem.Flow.StraightThroughRouting',
+          'RiverSystem.Flow.LaggedFlowRoutingWrapper')
 
 def other(target, name):
     if target is not None:
@@ -84,27 +104,47 @@ for element in network.ConstituentsManagement.Elements:
     for unit in each(element, 'FunctionalUnitData'):
         for model in each(unit, 'ConstituentModels'):
             for source in each(model, 'ConstituentSources'):
-                other(source.GenerationModel,
-                      name + ' / ' + unit.DisplayName + ' / ' + model.Constituent.Name)
+                use = name + ' / ' + unit.DisplayName + ' / ' + model.Constituent.Name
+                other(source.GenerationModel, use)
+                # Normally the functional unit's, which is recorded as such below
+                other(getattr(source.GenerationModel, 'RainfallRunoffModel', None), use)
 for variable in network.FunctionManager.Variables:
     other(variable, 'variable ' + variable.Name)
 for position, node in enumerate(network.Nodes):
     other(node, 'node ' + node.Name)
     other(node.NodeModel, 'node ' + node.Name)
+    check(node, 'RiverSystem.Node')
+    check(node.NodeModel, 'RiverSystem.Nodes.Confluence.ConfluenceNodeModel',
+          'RiverSystem.Nodes.Gauge.GaugeNodeModel', 'RiverSystem.Nodes.WeirNodeModel')
+    check(node.FlowPartitioning)
+    # A weir has a reach with its own routing, which isn't among the links
+    reach = getattr(node.NodeModel, 'UpstreamReach', None)
+    if reach is not None:
+        other(reach, 'the reach upstream of node ' + node.Name)
+        other(reach.FlowRouting, 'the reach upstream of node ' + node.Name)
+        check(reach, 'RiverSystem.WeirUpstreamReach')
+        check_routing(reach.FlowRouting)
     if isinstance(node.NodeModel, GaugeNodeModel):
         owners[node.NodeModel] = ['gauge', position, 'node ' + node.Name]
 units = 0
 for c in network.Catchments:
     other(c, 'catchment ' + c.DisplayName)
     other(getattr(c, 'characteristics', None), 'catchment ' + c.DisplayName)
+    check(c, 'RiverSystem.Catchments.Catchment')
+    for model in each(c, 'CatchmentModels'):
+        check(model)
     for fu in c.FunctionalUnits:
         name = c.DisplayName + ' / ' + fu.definition.Name
         other(fu, 'functional unit ' + name)
+        check(fu, 'RiverSystem.Catchments.StandardFunctionalUnit')
+        check_runoff(fu.rainfallRunoffModel)
         if fu.rainfallRunoffModel is not None:
             owners[fu.rainfallRunoffModel] = ['runoff', units, name]
         units += 1
 for position, link in enumerate(network.Links):
     owners[link] = ['link', position, link.DisplayName]
+    check(link, 'RiverSystem.Link')
+    check_routing(link.FlowRouting)
     if link.FlowRouting is not None:
         owners[link.FlowRouting] = ['routing', position, link.DisplayName]
 
@@ -114,8 +154,12 @@ def find_owner(usage):
         return ['other', -1, usage.Name or 'an unknown object']
     if target in owners:
         return owners[target]
-    gone = isinstance(target, (RainfallRunoffModel, AbstractFlowRouting, NodeModel))
-    return ['gone' if gone else 'other', -1, usage.Name or 'an object of type ' + target.GetType().FullName]
+    name = usage.Name or 'an object of type ' + target.GetType().FullName
+    if not isinstance(target, (RainfallRunoffModel, AbstractFlowRouting)):
+        return ['other', -1, name]
+    if unknown:
+        return ['other', -1, name + ' (not found in the model, but ' + unknown[0] + ' might use it)']
+    return ['replaced', -1, name]
 
 def property_of(usage):
     ri = usage.ReflectedItem
@@ -168,24 +212,6 @@ for g, group in enumerate(network.DataManager.DataGroups):
 for f, function in enumerate(network.FunctionManager.Functions):
     for usage in function.Usages:
         result.append(describe('function', usage, function.FullName, True, str(f)))
-'''
-
-# Removes the uses of objects that are gone, and lists them
-CLEAR_LEFTOVERS_SCRIPT = '''
-result = []
-for group in network.DataManager.DataGroups:
-    for detail in group.DataDetails:
-        for usage in list(detail.Usages):
-            owner = find_owner(usage)
-            if owner[0] == 'gone':
-                result.append(property_of(usage) + ' of ' + owner[2] + ': ' + path_of(group) + '/' + detail.Name)
-                network.DataManager.RemoveUsage(usage.ReflectedItem)
-for function in network.FunctionManager.Functions:
-    for usage in list(function.Usages):
-        owner = find_owner(usage)
-        if owner[0] == 'gone':
-            result.append(property_of(usage) + ' of ' + owner[2] + ': ' + function.FullName)
-            network.FunctionManager.RemoveUsage(usage.ReflectedItem)
 '''
 
 # Stops Source saving the results or log of a run to files, usually beside the project, and
@@ -354,14 +380,14 @@ class BundleExtractor(SourceExtractor):
 
         passive_gauges, problems = self._check_gauges()
         covered = {}
-        gone = {}
+        replaced = {}
         for what, kind, position, element, prop, name, is_used, identifier in model.simplify_response(response):
             if kind in exported:
                 # Source can record one series twice on a property
                 uses = covered.setdefault((what, kind, position, element, prop), {})
                 uses[identifier] = (name, is_used and uses.get(identifier, (name, True))[1])
-            elif kind == 'gone':
-                gone.setdefault((what, name), []).append('%s of %s' % (prop, element))
+            elif kind == 'replaced':
+                replaced.setdefault((what, name, identifier), []).append('%s of %s' % (prop, element))
             elif (what, kind, prop) == ('time series', 'gauge', 'GaugingFlow') and position in passive_gauges:
                 logger.warning('%s has observed flow (time series %s). It doesn\'t affect the simulation, '
                                'and the observations are not exported.', element, name)
@@ -369,14 +395,11 @@ class BundleExtractor(SourceExtractor):
                 problems.append('%s of %s: %s %s is on something the export doesn\'t cover' % (
                     prop, element, what, name))
 
-        for (what, name), uses in gone.items():
-            problems.append('%d use%s of %s %s (%s%s)' % (
-                len(uses), '' if len(uses) == 1 else 's', what, name, ', '.join(uses[:3]),
-                ', ...' if len(uses) > 3 else ''))
-        if gone:
-            problems[-1] += (' are left over from models that are no longer in the model, which can happen when a model '
-                             'is replaced. To clear them, call veneer.bundle.clear_leftover_uses(v) with the project '
-                             'open, save the project and export again')
+        # An object that isn't in the model can't affect a run
+        for (what, name, _), uses in replaced.items():
+            logger.warning('%d use%s of %s %s left over from models that have been replaced; not exported (%s%s)',
+                           len(uses), '' if len(uses) == 1 else 's', what, name, ', '.join(uses[:3]),
+                           ', ...' if len(uses) > 3 else '')
 
         for (what, kind, position, element, prop), uses in covered.items():
             uses = list(uses.values())
@@ -593,8 +616,10 @@ class BundleExtractor(SourceExtractor):
         self.progress('Running the model')
         _query('Running the model', self.v.run_model)
         run = _query('retrieve_run', self.v.retrieve_run)
-        if not run or run.get('Status', 'RunSuccess') != 'RunSuccess':
-            raise BundleError('The run gave no results' if not run else 'The run ended as %s' % run['Status'])
+        if not run:
+            raise BundleError('The run gave no results')
+        if run.get('Status') != 'RunSuccess':
+            raise BundleError('The run didn\'t report success: its status is %s' % (run.get('Status') or 'missing'))
         flows = self._link_flows(run, recorder['retriever'], links)
 
         self.current_dest = os.path.join(self.dest, 'results')
@@ -640,19 +665,6 @@ class BundleExtractor(SourceExtractor):
         return flows
 
 
-def clear_leftover_uses(v):
-    '''
-    Remove the time series and functions that Source still records for models no longer in the
-    scenario, which it can keep when a runoff, routing or node model is replaced. They don't affect
-    a run, but stop an export.
-
-    Changes the open project only: save it to keep the change. Returns what was removed.
-    '''
-    model = v.model
-    script = model._init_script() + OWNERS_SCRIPT + CLEAR_LEFTOVERS_SCRIPT
-    return model.simplify_response(_query('Clearing leftover uses', model._safe_run, script)['Response'])
-
-
 # --- Private text
 #
 # Names in a project often come from files, so a path on someone's computer can appear in any
@@ -689,6 +701,9 @@ def _private_patterns(status):
         _START + r'[A-Za-z]\\\w', _START + r'[A-Za-z]/(?:[^\n,"/]+/)+[^\n,"/]+\.[A-Za-z]\w{1,4}' + _END,
         r'\\\\[^\\\s]', r'file://', r'(?<![:\w/])//[\w.\-]+/\w',     # network paths
     ]
+    # Anyone's folder, as written or made into a name
+    user_folders = r'(?:users|documents[ _.\-]*and[ _.\-]*settings)'
+    patterns.append(_START + r'[A-Za-z]' + _SEPARATORS + user_folders + _SEPARATORS + r'[^\W_]')
     patterns += _path_patterns(status.get('HostExe') or '')
     patterns += _path_patterns(ntpath.dirname(status.get('ProjectFullFilename') or ''))
 
@@ -696,15 +711,18 @@ def _private_patterns(status):
     if user:
         # A login can also be a word or a place name, so it must look like part of a path.
         # What follows or precedes it within one: a space does, so Sam/x is found but not Sam Creek/x
-        inside = r'''[^\\/\n\t,;"'()=\[\]]'''
+        inside = r'''[^\\/\r\n\t,;"'()=\[\]]'''
         patterns += [
             r'(?<=[\\/])%s(?!%s)' % (user, inside),
             r'(?<!%s)%s(?=[\\/])' % (inside, user),
             # In a folder of users
             r'%s(?:users|home|documents[ _]and[ _]settings|profiles)%s%s%s' % (
                 _START, _SEPARATORS, user, _END),
-            # After a drive, with more of the path after it
-            r'%s[A-Za-z]%s(?:[^\n,"]*[_\-.:\\/])?%s(?=[_\-.:\\/])' % (_START, _SEPARATORS, user),
+            # After a drive and a folder
+            r'%s[A-Za-z]%s[^\W_](?:[^\n,"]*[^\W_])?%s%s(?:(?=[_\-.])|(?!%s))' % (
+                _START, _SEPARATORS, _SEPARATORS, user, inside),
+            # Straight after a drive, with more of the path after it
+            r'%s[A-Za-z]%s%s(?=[_\-.:\\/])' % (_START, _SEPARATORS, user),
         ]
     return [re.compile(p, re.IGNORECASE) for p in patterns]
 

@@ -80,16 +80,14 @@ python -m veneer.bundle --project ExampleProject.rsproj --veneer-exe FlowMatters
 
 With `--project`, the command opens the project, changes it in memory only and closes it without saving. That includes switching off any automatic saving of results, so `--with-results` leaves no files beside the project.
 
-If the export can't be complete, it stops with the reason. Two reasons need a change in Source:
+If the export can't be complete, it stops with the reason.
 
-* **Private text.** The export stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source. Other names that came from file names, such as `D_models_rain_csv`, are not recognised, so check them yourself.
-* **Leftovers from replaced models.** Source can keep the time series and functions of a model that has since been replaced. With the project open, remove them as below, then save the project:
+It also stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source in Source, then export again. Two things to know about this check:
 
-```python
-from veneer import Veneer
-from veneer.bundle import clear_leftover_uses
-print(clear_leftover_uses(Veneer(port=9876)))   # lists what was removed
-```
+* A data source, or a folder of them, named exactly like your login is refused, even if it is an ordinary word: with the login `sam`, a data source called `Sam`. Give it a longer name, such as `Sam Creek`.
+* Names that came from files in other folders, such as `D_models_rain_csv`, are not recognised, so check them yourself.
+
+Source can keep the time series and functions of a runoff or routing model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
 
 ## Documentation and Training
 
