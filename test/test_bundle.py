@@ -45,8 +45,8 @@ def _safe(name):
 
 # Methods that scripts call only to look something up
 LOOKUPS = {'append', 'endswith', 'insert', 'join', 'replace', 'splitlines', 'startswith', 'strip',
-           'Exists', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetType', 'GetUsedTimeSeries',
-           'GetValue'}
+           'Exists', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetTimeSpan', 'GetType',
+           'GetUsedTimeSeries', 'GetValue', 'SmallerTimeStep'}
 
 
 def _changes_the_project(script):
@@ -221,6 +221,8 @@ class StubModel:
             result = _response([self.stub.runoff_at_end, self.stub.other_routing])
         elif 'UnaccountedDifferenceMode' in script:
             result = _response(self.stub.gauges)
+        elif 'UseAnalyticalSolution' in script:
+            result = _response(self.stub.unstated)
         elif 'GetInstructions' in script:
             result = _response(self.stub.start_changes)
         elif '.Reload(' in script:
@@ -258,6 +260,7 @@ class StubVeneer:
         self.reload_answer = ['reloaded', 0]
         self.reload_values = {}           # series -> its values once reloaded
         self.start_changes = []
+        self.unstated = []                # [kind, name] of settings no table states
         # Only a run gives the links the saved option. Until then they say False, whatever it is
         self.runoff_at_end = True
         self.other_routing = []           # [link, type] for routing that's not storage or straight through
@@ -532,12 +535,40 @@ def test_where_runoff_enters_a_link_is_what_a_run_would_use(stub, tmp_path, runo
     assert list(read(tmp_path, 'fr-R')[AT_TOP]) == [not runoff_at_end] * 2
 
 
-def test_runoff_at_the_start_of_a_link_whose_table_cannot_say_so_stops_the_export(stub, tmp_path):
-    stub.other_routing = [['link 1', 'Some.Lag'], ['link 2', 'Some.Lag']]
+LAG, LAURENSON_LAG, LAURENSON, MUSKINGUM = ['RiverSystem.Flow.%sWrapper' % n for n in (
+    'LaggedFlowRouting', 'LaurensonLag', 'Laurenson', 'Muskingum')]
+
+
+@pytest.mark.parametrize('types, can_change', [
+    ([LAG, LAG], True), ([LAG, LAURENSON_LAG], True),
+    # These lose runoff added at the end
+    ([MUSKINGUM, MUSKINGUM], False), ([LAG, LAURENSON], False), (['Some.Lag', LAG], False)])
+def test_runoff_at_the_start_of_a_link_whose_table_cannot_say_so_stops_the_export(stub, tmp_path, types, can_change):
+    stub.other_routing = [['link 1', types[0]], ['link 2', types[1]]]
     extract(stub, tmp_path)
     stub.runoff_at_end = False
-    with pytest.raises(BundleError, match='start of each link.*link 1 .Some.Lag., link 2 .Some.Lag.'):
+    with pytest.raises(BundleError, match='start of each link') as e:
         extract(stub, tmp_path)
+    assert 'link 1 (%s), link 2 (%s)' % tuple(types) in str(e.value)
+    assert ('to add the runoff at the end' in str(e.value)) == can_change
+    assert "doesn't support" in str(e.value)
+
+
+@pytest.mark.parametrize('bias, power, generic, used', [
+    (0.0009, 1.0, True, (0, 1.0)), (-0.0009, 0.8, True, (0, 0.8)),
+    (0.0009, 1.0009, True, (0, 1.0009)),              # Source looks at the power only if the bias isn't 0
+    (0.2, 1.0009, True, (0.2, 1)), (0.2, 0.9991, True, (0.2, 1)),
+    (0.001, 1.0, True, (0.001, 1.0)), (0.2, 1.002, True, (0.2, 1.002)), (0.2, 0.998, True, (0.2, 0.998)),
+    (0.0009, 1.0009, False, (0.0009, 1.0009))])
+def test_storage_routing_values_are_rounded_as_a_run_does(stub, tmp_path, bias, power, generic, used):
+    stub.model.types['R']['parameters'] += ['InflowBias', 'IsGeneric', 'RoutingPower']
+    stub.links.append(Row(('link 2',), 'R', {'InflowBias': 0.3, 'RoutingPower': 0.7, 'IsGeneric': True}))
+    stub.links[0].values.update(InflowBias=bias, RoutingPower=power, IsGeneric=generic)
+    extract(stub, tmp_path)
+    table = read(tmp_path, 'fr-R')
+    assert list(table['InflowBias']) == [used[0], 0.3]
+    assert list(table['RoutingPower']) == [used[1], 0.7]
+    assert list(table['IsGeneric']) == [generic, True]
 
 
 def _runoff_entry(monkeypatch, configurations, default=True, routing=()):
@@ -1622,6 +1653,164 @@ def test_elements_with_the_same_kind_of_model_are_listed_together(stub, tmp_path
         ['groundwater', 'Reach 1', 'Example.Flux'], ['plugin', 'Example.Plugin', 0]]
     with pytest.raises(BundleError, match='catchments Upper, Lower .*Example.Model.*link Reach 1.*Example.Flux'):
         extract(stub, tmp_path)
+
+
+# --- Settings that no table states
+
+
+def test_settings_that_no_table_states_stop_the_export(stub, tmp_path):
+    stub.unstated = [['link off', 'link 1'], ['link off', 'link 2'], ['analytical', 'link 3']]
+    with pytest.raises(BundleError, match="deactivated links.*: link 1, link 2; .*analytical solution.*: link 3. "):
+        extract(stub, tmp_path)
+
+
+KINDS = ['link off', 'node off', 'splits flow', 'analytical', 'piecewise', 'losses', 'rating curve', 'lag storage',
+         'unit off', 'shared link', 'aggregated']
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_every_kind_of_setting_has_a_message(stub, tmp_path, kind):
+    stub.unstated = [[kind, 'Some name']]
+    with pytest.raises(BundleError, match='Some name'):
+        extract(stub, tmp_path)
+
+
+class Step(SourceObject):
+    def __eq__(self, other):
+        return self.seconds == other.seconds
+
+    def GetTimeSpan(self):
+        return SourceObject(TotalSeconds=float(self.seconds))
+
+
+class Series(SourceObject):
+    pass
+
+
+def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=()):
+    """
+    What the script finds, in a run with a daily time step.
+
+    data: (name, seconds of its time step, how it is aggregated, whether used). uses: (object, property)
+    """
+    tools = types.ModuleType('TIME.DataTypes.TimeTools')
+    tools.SmallerTimeStep = lambda a, b: a if a.seconds <= b.seconds else b
+    parent = types.ModuleType('TIME.DataTypes')
+    parent.TimeTools = tools
+    root = types.ModuleType('TIME')
+    root.DataTypes = parent
+    for m in (root, parent, tools):
+        monkeypatch.setitem(sys.modules, m.__name__, m)
+
+    def usage(target, member):
+        return SourceObject(ReflectedItem=SourceObject(TargetObject=target, Member=SourceObject(Name=member)))
+    series = [Series(DataInformation=method and SourceObject(AggregationMethod=method),
+                     Data=SourceObject(TimeSeries=SourceObject(timeStep=Step(seconds=s)))) for _, s, method, _ in data]
+    ignored = Series(DataInformation=SourceObject(AggregationMethod='Sum'),       # for another input set
+                     Data=SourceObject(TimeSeries=SourceObject(timeStep=Step(seconds=60))))
+    details = [SourceObject(Name=name, Usages=[SourceObject(ReflectedItem=None)] if used else [], AssociatedData=[s, ignored])
+               for (name, _, _, used), s in zip(data, series)]
+    item = SourceObject(DataSource=SourceObject(Data=series))
+    dry = SourceObject(Name='Dry')
+    network = SourceObject(
+        Links=list(links), Nodes=list(nodes), Catchments=list(catchments), InputSets=[dry],
+        DataManager=SourceObject(DataGroups=[
+            SourceObject(Name='climate', DataDetails=details, GetInputSetItem=lambda s: item if s is dry else None),
+            SourceObject(Name='empty', DataDetails=[], GetInputSetItem=lambda s: None)]),
+        FunctionManager=SourceObject(Functions=[SourceObject(Usages=[usage(*u) for u in uses])]))
+    variables = {'scenario': SourceObject(
+        Network=network, CurrentConfiguration=SourceObject(TimeStep=Step(seconds=86400)))}
+    exec(veneer.bundle.UNSTATED_SCRIPT % repr('Dry'), variables)
+    return variables['result']
+
+
+def _settings(name, routing=None, losses=(), curves=(), **values):
+    """A link. curves: for each, (dead storage, width) at each of its points."""
+    link = dict(DisplayName=name, Deactivated=False, Evaporation=0.0, RainFall=0.0,
+                FlowRouting=routing or _storage_routing(), FlowVsLossGainTable=[SourceObject(LossGain=x) for x in losses],
+                RatingCurveLibrary=SourceObject(Curves=[
+                    SourceObject(Points=[SourceObject(DeadStorage=d, Width=w) for d, w in c]) for c in curves]))
+    return SourceObject(**dict(link, **values))
+
+
+def _storage_routing(**values):
+    return Routing(**dict(dict(UseAnalyticalSolution=False, IsGeneric=True), **values))
+
+
+def test_ordinary_links_have_nothing_to_report(monkeypatch):
+    lag = SourceObject('RiverSystem.Flow.LaggedFlowRoutingWrapper', InitialStorage=0.0, LagTimeInSeconds=86400.0)
+    links = [_settings('a'), _settings('b', losses=[0.0, 0.0]), _settings('c', RatingCurveLibrary=None),
+             _settings('lag', lag, losses=[1.0], curves=[[(5.0, 1.0)]]), _settings('without', FlowRouting=None),
+             _settings('levels only', curves=[[(0.0, 5.0), (0.0, 9.0)], []])]
+    assert _unstated(monkeypatch, links) == []
+
+
+def test_settings_of_links_that_change_flow_are_found(monkeypatch):
+    def lag(storage, seconds):
+        return SourceObject('RiverSystem.Flow.LaggedFlowRoutingWrapper', InitialStorage=storage, LagTimeInSeconds=seconds)
+    derived = SourceObject('Example.Routing', base_type=Routing().GetType(), UseAnalyticalSolution=True, IsGeneric=True)
+    links = [_settings('off', Deactivated=True), _settings('exact', _storage_routing(UseAnalyticalSolution=True)),
+             _settings('derived', derived), _settings('table', _storage_routing(IsGeneric=False)),
+             _settings('leaky', losses=[0.0, -1.0]), _settings('dead', curves=[[(0.0, 0.0)], [(0.0, 5.0), (7.0, 9.0)]]),
+             _settings('filled', lag(5.0, 86400.0)), _settings('rounded to a day', lag(5.0, 43200.0)),
+             _settings('rounded to 0', lag(5.0, 43199.0))]
+    assert _unstated(monkeypatch, links) == [
+        ['link off', 'off'], ['analytical', 'exact'], ['analytical', 'derived'], ['piecewise', 'table'],
+        ['losses', 'leaky'], ['rating curve', 'dead'], ['lag storage', 'filled'],
+        ['lag storage', 'rounded to a day']]
+
+
+@pytest.mark.parametrize('prop', ['Evaporation', 'RainFall'])
+def test_a_rating_curve_matters_if_there_is_rain_or_evaporation(monkeypatch, prop):
+    curve = [[(0.0, 5.0)]]
+    links = [_settings('value', curves=curve, **{prop: 2.0}), _settings('fed', curves=curve), _settings('other', curves=curve),
+             _settings('no curve', **{prop: 2.0}), _settings('no width', curves=[[(0.0, 0.0)]], **{prop: 2.0})]
+    uses = [(links[1], prop), (links[2], 'TimeSeriesFlux')]
+    assert _unstated(monkeypatch, links, uses=uses) == [['rating curve', 'value'], ['rating curve', 'fed']]
+
+
+def _node(name, model=NodeModel(), up=1, down=1, partition=None, off=True):
+    return SourceObject(Name=name, NodeModel=model, FlowPartitioning=partition, Deactivated=off,
+                        UpstreamLinks=[SourceObject()] * up, DownstreamLinks=[SourceObject()] * down)
+
+
+def test_nodes_that_split_flow_but_look_like_another_type_are_found(monkeypatch):
+    # The network gives a node's type as its model's, and leaves out how it splits flow
+    splitter = SourceObject('Some.Partitioner')
+    nodes = [_node('confluence', partition=splitter, off=False), _node('gauge', Gauge(), partition=splitter, off=False),
+             _node('two ways', down=2, off=False), _node('one way', up=3, off=False), _node('outlet', down=0, off=False),
+             _node('splitter', None, down=2, partition=splitter, off=False),
+             _node('storage', SourceObject('Some.StorageNodeModel'), down=2, partition=splitter, off=False)]
+    assert _unstated(monkeypatch, nodes=nodes) == [
+        ['splits flow', n] for n in ('confluence', 'gauge', 'two ways')]
+
+
+def test_deactivated_nodes_that_change_flow_are_found(monkeypatch):
+    storage = SourceObject('Some.StorageNodeModel')
+    nodes = [_node('in line'), _node('gauge', Gauge()), _node('plain', None), _node('top', up=0), _node('end', down=0),
+             _node('junction', up=2), _node('split', down=2), _node('storage', storage), _node('splitter', None, partition=storage),
+             _node('on', storage, up=2, down=2, off=False)]
+    assert _unstated(monkeypatch, nodes=nodes) == [
+        ['node off', n] for n in ('junction', 'split', 'storage', 'splitter')]
+
+
+def test_units_and_catchments_that_a_run_leaves_out_are_found(monkeypatch):
+    def unit(name, active, area):
+        return SourceObject(IsActive=active, areaInSquareMeters=area, definition=SourceObject(Name=name))
+    first, second = SourceObject(DisplayName='link 1'), SourceObject(DisplayName='link 2')
+    catchments = [
+        SourceObject(DisplayName='A', DownstreamLink=first, FunctionalUnits=[unit('Forest', False, 5.0), unit('Crop', True, 5.0)]),
+        SourceObject(DisplayName='B', DownstreamLink=second, FunctionalUnits=[unit('Forest', False, 0.0)]),
+        SourceObject(DisplayName='C', DownstreamLink=first, FunctionalUnits=[]),
+        SourceObject(DisplayName='D', DownstreamLink=None, FunctionalUnits=[]),
+        SourceObject(DisplayName='E', DownstreamLink=None, FunctionalUnits=[])]
+    assert _unstated(monkeypatch, catchments=catchments) == [['unit off', 'A / Forest'], ['shared link', 'C (link 1)']]
+
+
+def test_series_that_a_run_aggregates_are_found(monkeypatch):
+    data = [('hourly', 3600, 'Sum', True), ('daily', 86400, 'Sum', True), ('monthly', 2592000, 'Sum', True),
+            ('unused', 3600, 'Sum', False), ('without', 3600, 'NotSet', True), ('unknown', 3600, None, True)]
+    assert _unstated(monkeypatch, data=data) == [['aggregated', 'climate / hourly']]
 
 
 # --- Analysis type

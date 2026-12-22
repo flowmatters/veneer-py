@@ -313,6 +313,15 @@ def reload():
 result = reload()
 '''
 
+# Defines is_storage_routing(routing): whether it is Source's storage routing, or based on it
+STORAGE_ROUTING_SCRIPT = '''
+def is_storage_routing(routing):
+    kind = None if routing is None else routing.GetType()
+    while kind is not None and kind.FullName != 'RiverSystem.Flow.StorageRouting':
+        kind = kind.BaseType
+    return kind is not None
+'''
+
 # Lists what Source changes in the model when a run starts, which the saved values don't show, as
 # [kind, name, count of changes or type of model]. The kinds are
 #   typed, file: changes in the input set, or one it inherits from, typed in or read from a file
@@ -326,7 +335,7 @@ result = reload()
 # GetInstructions gives the lines a run applies. Lines starting with // are comments. The changes
 # of the parent input set count even if they aren't linked to this set's: Source 6.10 then leaves
 # them out of a run, but they would be linked again if the set were edited.
-START_CHANGES_SCRIPT = '''
+START_CHANGES_SCRIPT = STORAGE_ROUTING_SCRIPT + '''
 input_set = [s for s in scenario.Network.InputSets if s.Name == %s][0]
 result = []
 seen = []
@@ -378,12 +387,6 @@ def add_models(kind, element, models):
     for model in models or []:
         result.append([kind, element.DisplayName, model.GetType().FullName])
 
-def is_storage_routing(routing):
-    kind = None if routing is None else routing.GetType()
-    while kind is not None and kind.FullName != 'RiverSystem.Flow.StorageRouting':
-        kind = kind.BaseType
-    return kind is not None
-
 for c in scenario.Network.Catchments:
     add_models('catchment', c, c.CatchmentModels)
 for link in scenario.Network.Links:
@@ -405,6 +408,115 @@ for m in models:
         result.append(['plugin', m.GetType().FullName, 0])
 '''
 
+# Lists the settings saved with the project that change the flow in a run and that no table states, as
+# [kind, name]. UNSTATED has the kinds. A setting that makes no difference to the flow is left out:
+#   only storage routing reads a link's tables of losses and rating curves. A rating curve matters if
+#     the last point has dead storage, or if its widths let rain or evaporation act on the link
+#   water that lag routing holds at the start of a run stays there if the lag, rounded to whole time
+#     steps, is 0
+#   a deactivated node only passes on its flow, as a confluence or a gauge does. But it takes flow
+#     from one link and gives it to one link, whatever others it has
+#   the network gives a node's type as its model's, so it doesn't show that a confluence or a gauge also
+#     splits flow. One with two links downstream and no rule to split flow gives it to neither
+#   a run looks for one catchment for each link, and takes the first
+#   an input is aggregated only if its time step is shorter than the run's
+UNSTATED_SCRIPT = STORAGE_ROUTING_SCRIPT + '''
+import TIME.DataTypes.TimeTools as TimeTools
+network = scenario.Network
+step = scenario.CurrentConfiguration.TimeStep
+result = []
+
+def is_set(value):
+    return abs(value) > 0
+
+# What has a time series or function on it, as (object, property)
+input_set = [s for s in network.InputSets if s.Name == %s][0]
+used = [detail for group in network.DataManager.DataGroups for detail in group.DataDetails if len(detail.Usages) > 0]
+driven = []
+for holder in used + list(network.FunctionManager.Functions):
+    for usage in holder.Usages:
+        if usage.ReflectedItem is not None and usage.ReflectedItem.Member is not None:
+            driven.append((usage.ReflectedItem.TargetObject, usage.ReflectedItem.Member.Name))
+
+def acts(link, name):
+    return is_set(getattr(link, name)) or any(target is link and prop == name for target, prop in driven)
+
+def rating_curve_matters(link):
+    curves = [] if link.RatingCurveLibrary is None else link.RatingCurveLibrary.Curves
+    curves = [list(c.Points) for c in curves if len(c.Points) > 0]
+    if any(is_set(points[-1].DeadStorage) for points in curves):
+        return True
+    return any(is_set(p.Width) for points in curves for p in points) and (
+        acts(link, 'Evaporation') or acts(link, 'RainFall'))
+
+for link in network.Links:
+    routing = link.FlowRouting
+    if link.Deactivated:
+        result.append(['link off', link.DisplayName])
+        continue
+    if is_set(getattr(routing, 'InitialStorage', 0)) and routing.LagTimeInSeconds >= step.GetTimeSpan().TotalSeconds / 2:
+        result.append(['lag storage', link.DisplayName])
+    if not is_storage_routing(routing):
+        continue
+    if routing.UseAnalyticalSolution:
+        result.append(['analytical', link.DisplayName])
+    if not routing.IsGeneric:
+        result.append(['piecewise', link.DisplayName])
+    if any(is_set(row.LossGain) for row in link.FlowVsLossGainTable):
+        result.append(['losses', link.DisplayName])
+    if rating_curve_matters(link):
+        result.append(['rating curve', link.DisplayName])
+
+passes_flow_on = ['RiverSystem.Nodes.Confluence.ConfluenceNodeModel', 'RiverSystem.Nodes.Gauge.GaugeNodeModel']
+for node in network.Nodes:
+    if node.Deactivated and (
+            node.FlowPartitioning is not None or len(node.UpstreamLinks) > 1 or len(node.DownstreamLinks) > 1
+            or (node.NodeModel is not None and node.NodeModel.GetType().FullName not in passes_flow_on)):
+        result.append(['node off', node.Name])
+    elif not node.Deactivated and node.NodeModel is not None and node.NodeModel.GetType().FullName in passes_flow_on and (
+            node.FlowPartitioning is not None or len(node.DownstreamLinks) > 1):
+        result.append(['splits flow', node.Name])
+
+taken = []
+for c in network.Catchments:
+    for fu in c.FunctionalUnits:
+        # Source doesn't run a unit with an area of 0, to this precision
+        if not fu.IsActive and fu.areaInSquareMeters > 1e-8:
+            result.append(['unit off', c.DisplayName + ' / ' + fu.definition.Name])
+    if c.DownstreamLink is None:
+        continue
+    if any(link is c.DownstreamLink for link in taken):
+        result.append(['shared link', '%%s (%%s)' %% (c.DisplayName, c.DownstreamLink.DisplayName)])
+    taken.append(c.DownstreamLink)
+
+for group in network.DataManager.DataGroups:
+    item = group.GetInputSetItem(input_set)
+    data = [] if item is None else list(item.DataSource.Data)
+    for detail in group.DataDetails:
+        if len(detail.Usages) > 0 and any(
+                d.DataInformation is not None and str(d.DataInformation.AggregationMethod) != 'NotSet'
+                and not TimeTools.SmallerTimeStep(step, d.Data.TimeSeries.timeStep) == step
+                for d in detail.AssociatedData if any(d is x for x in data)):
+            result.append(['aggregated', group.Name + ' / ' + detail.Name])
+'''
+
+# What to say of each kind above
+UNSTATED = {
+    'link off': 'deactivated links, which don\'t route flow and lose the runoff from their catchment',
+    'node off': 'deactivated nodes, which leave out what the node does, or the flow of all but one link',
+    'splits flow': 'confluences or gauges that also split flow, or have more than one link downstream',
+    'analytical': 'links set to use the analytical solution of storage routing, a different calculation that ignores '
+                  'the runoff from their catchment',
+    'piecewise': 'links whose storage routing uses a table of travel times (a piecewise relationship)',
+    'losses': 'links with losses or gains that depend on the flow',
+    'rating curve': 'links with a rating curve that gives them dead storage, or a surface for rain or evaporation',
+    'lag storage': 'links with lag routing that hold water at the start of the run',
+    'unit off': 'functional units that are switched off, which give no runoff',
+    'shared link': 'catchments whose runoff Source ignores, as another catchment is on the same link',
+    'aggregated': 'time series with a shorter time step than the run, which Source aggregates in a way the export '
+                  'doesn\'t state',
+}
+
 # Says where the runoff from a link's catchment enters it in a run, as [whether at the end, [[link,
 # type of routing], ...]]. The links listed are those whose tables can't state it: straight
 # through routing doesn't depend on it, and storage routing has a property for it.
@@ -423,6 +535,10 @@ result = [(saved + [CatchmentsConfiguration()])[0].RunOffAtEnd,
           [[link.DisplayName, link.FlowRouting.GetType().FullName] for link in scenario.Network.Links
            if link.FlowRouting is not None and link.FlowRouting.GetType().FullName not in stated]]
 '''
+
+# Routing, of the kinds whose tables can't state where runoff enters, that can add it at the end of the
+# link instead. Any other, eg Muskingum, loses runoff added there
+LAGS = ['RiverSystem.Flow.LaggedFlowRoutingWrapper', 'RiverSystem.Flow.LaurensonLagWrapper']
 
 # Stops Source saving the results or log of a run to files, usually beside the project, and
 # lists anything still set to do so
@@ -515,6 +631,7 @@ class BundleExtractor(SourceExtractor):
         self.data_sources = _query('data_sources', self.v.data_sources)
         self.input_set = self._current_input_set()
         self._check_start_changes()
+        self._check_unstated()
         self._find_used_items()
 
         self._extract_run_configuration()
@@ -597,6 +714,20 @@ class BundleExtractor(SourceExtractor):
             raise BundleError('Source would change the model when a run starts, so the exported values might not be '
                               'the ones a run uses: %s' % '; '.join(problems))
         self._check_plugins(plugins)
+
+    def _check_unstated(self):
+        '''Refuse a project with settings that change the flow in a run and that no table states.'''
+        model = self.v.model
+        script = model._init_script() + UNSTATED_SCRIPT % _unicode_literal(self.input_set)
+        response = _query('settings that change the flow', model._safe_run, script)['Response']
+        found = {}
+        for kind, name in model.simplify_response(response) or []:
+            found.setdefault(kind, []).append(name)
+        if found:
+            raise BundleError('The project has settings that change the flow in a run, and the export can\'t include them: '
+                              '%s. If the model can do without them, change them in Source and save the project under a '
+                              'new name' % '; '.join('%s: %s' % (UNSTATED[kind], ', '.join(names))
+                                                     for kind, names in found.items()))
 
     def _check_plugins(self, names):
         '''Refuse a project with plugin models, given by name, that act during a run in unknown ways.'''
@@ -817,26 +948,42 @@ class BundleExtractor(SourceExtractor):
         response = _query('where runoff enters links', model._safe_run, model._init_script() + RUNOFF_ENTRY_SCRIPT)
         at_end, others = model.simplify_response(response['Response'])
         if not at_end and others:
-            raise BundleError(
-                'The project is set to add the runoff from each catchment at the start of each link, not at its end. The '
-                'export can state that for storage routing, but not for the routing of: %s. If it doesn\'t matter for '
-                'your use, set the project to add the runoff at the end and save it under a new name' % ', '.join('%s (%s)' % (name, kind) for name, kind in others))
+            message = ('The project is set to add the runoff from each catchment at the start of each link, not at its '
+                       'end. The export doesn\'t support that for the routing of: %s' % ', '.join(
+                           '%s (%s)' % (name, kind) for name, kind in others))
+            if all(kind in LAGS for _, kind in others):
+                message += ('. If it doesn\'t matter for your use, set the project to add the runoff at the end and save '
+                            'it under a new name')
+            raise BundleError(message)
         return not at_end
 
     def _extract_routing_configuration(self):
+        at_start = self._runoff_enters_at_start()
+
+        def as_run(table):
+            '''The values that the start of a run gives the links.'''
+            if 'link.ReceiveCatchmentFluxAtTop' in table.columns:
+                table = table.assign(**{'link.ReceiveCatchmentFluxAtTop': at_start})
+            if {'InflowBias', 'RoutingPower', 'IsGeneric'} <= set(table.columns):
+                # As StorageRouting.GetQlimit rounds them. It looks at the power only if it leaves the bias
+                generic = table['IsGeneric'].astype(bool)
+                no_bias = generic & (table['InflowBias'].abs() < 0.001)
+                linear = generic & ~no_bias & ((table['RoutingPower'] - 1).abs() < 0.001)
+                table = table.assign(InflowBias=table['InflowBias'].mask(no_bias, 0.0),
+                                     RoutingPower=table['RoutingPower'].mask(linear, 1.0))
+            return table
+
         routing = self._extract_models_and_parameters(
-            'link.routing', 'routing_models', 'fr', attachments=True,
-            set_by_run={'link.ReceiveCatchmentFluxAtTop': self._runoff_enters_at_start()})
+            'link.routing', 'routing_models', 'fr', attachments=True, as_run=as_run)
         self._extract_models_and_parameters('link.constituents', 'transportmodels', 'cr')
         return routing
 
-    def _extract_models_and_parameters(self, path, model_fn, param_prefix, attachments=False, set_by_run=None, **kwargs):
+    def _extract_models_and_parameters(self, path, model_fn, param_prefix, attachments=False, as_run=None, **kwargs):
         '''
         Write the table of models, and for each model type its parameter values and scalar
         input values and, with attachments, the time series and functions attached to it.
 
-        set_by_run: parameter -> the value that the start of a run gives it in every model, to export
-        in place of the current one.
+        as_run: a function that gives a table of parameters the values that the start of a run would.
 
         With attachments, returns the paths in the time series tables and the names in the function
         tables, each by the position of the element among all of them and the property's name.
@@ -868,8 +1015,8 @@ class BundleExtractor(SourceExtractor):
             tables = _query(name, tabulate, *args, **dict(kwargs, **options))
             for m in types:
                 table = tables[m]
-                if prefix == param_prefix:
-                    table = table.assign(**{p: v for p, v in (set_by_run or {}).items() if p in table.columns})
+                if prefix == param_prefix and as_run:
+                    table = as_run(table)
                 missing = [p for p in properties[m] if p not in table.columns]
                 if missing:
                     raise BundleError('%s of %s: Source returned nothing for %s' % (

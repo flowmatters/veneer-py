@@ -87,7 +87,7 @@ It also stops if it would include a file path or your user name, including a pat
 * A data source, or a folder of them, named exactly like your login is refused, even if it is an ordinary word: with the login `sam`, a data source called `Sam`. Give it a longer name, such as `Sam Creek`. So is a name that ends with your login and looks like a path, with a single letter for the drive: `Zone_B_North_Sam`.
 * Names that came from files in other folders, such as `D_models_rain_csv`, are not recognised, so check them yourself.
 
-The exported values must be the ones a run in Source would use, so what happens when a run starts matters too.
+The exported values must be the ones a run in Source would use, so what happens when a run starts matters too. For example, storage routing treats an inflow bias within 0.001 of 0 as 0 and, if the bias isn't that small, a routing power within 0.001 of 1 as 1, so those values are exported.
 
 **Data sources set to reload their file on each run (Reload on Run).** With `--project`, the ones the export needs are reloaded from their files first, as a run does, and the command says which. The files must be where the project expects them. It stops if a file is missing, can't be read, no longer has the series the project uses or doesn't cover the period of the run, or if the series come from another scenario instead of a file. With `--port`, the open project is left alone and the export stops. Either reload the data source in Source and turn off Reload on Run for it, or save the project, close Source and use `--project`. Saving keeps every change you have made since opening the project, and nothing from the export. Series that the model doesn't use, and kinds of data source that Source never reloads, don't matter.
 
@@ -111,7 +111,14 @@ The exported values must be the ones a run in Source would use, so what happens 
 * a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
 * a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model, or on a property that isn't an input or parameter of its runoff or routing model;
 * several time series, or several functions, are on one property;
-* the project is set to add the runoff from each catchment at the start of its link, not at the end, and a link has routing other than storage routing or straight through routing. The export can't state it for other kinds;
+* the project is set to add the runoff from each catchment at the start of its link, not at the end, and a link has routing other than storage routing or straight through routing. If those links all have lag routing or Laurenson lag routing, you can set the project to add the runoff at the end instead. Don't do that for other kinds, such as Muskingum: Source would lose the runoff;
+* a link is deactivated. So is a node, if that changes the flow: a storage, for example, or a node where links join;
+* a confluence or a gauge also splits flow, or has more than one link downstream;
+* a link with storage routing uses the analytical solution, a piecewise table of travel times, or losses and gains that depend on the flow;
+* a link with storage routing has a rating curve with dead storage, or a rating curve together with rain or evaporation on the link. Any other rating curve doesn't matter;
+* a link with lag routing holds water at the start of the run;
+* a functional unit is switched off, or two catchments are on the same link, where Source runs only one of them;
+* an input time series has a shorter time step than the run, so that Source aggregates it;
 * the project has more than one constituent source;
 * two catchments, or two functional units of a catchment, have the same name.
 
