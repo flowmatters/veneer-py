@@ -12,6 +12,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 import types
 import zipfile
 from datetime import datetime
@@ -958,9 +959,14 @@ class SourceScenario:
                                  definition=SourceObject(Name='Forest'))
         self.catchment = SourceObject('RiverSystem.Catchments.Catchment', DisplayName='A', CatchmentModels=[],
                                       FunctionalUnits=[self.unit])
-        self.link = SourceObject('RiverSystem.Link', DisplayName='link 1', FlowRouting=Routing())
+        self.link = SourceObject('RiverSystem.Link', DisplayName='link 1', FlowRouting=Routing(),
+                                 PluginDataModels=[], GroundWaterModels=[])
         self.nodes = [SourceObject('RiverSystem.Node', Name=n, NodeModel=m, FlowPartitioning=None)
                       for n, m in (('Top', NodeModel()), ('Outlet', Gauge()))]
+        self.nodes[1].NodeModel.ForecastModel = SourceObject('RiverSystem.Operations.ForecastModels.TrendForecastModel')
+        # Every scenario has these two
+        self.plugins = [SourceObject('RiverSystem.ScenarioSets.RecorderSets.RecorderSetManager'),
+                        SourceObject('RiverSystem.ScenarioExplorer.ParameterSet.ParameterSetManager')]
         self.elements = []
 
     def owner(self, target, monkeypatch, name=None):
@@ -983,7 +989,7 @@ class SourceScenario:
         network = SourceObject(
             Nodes=self.nodes, Links=[self.link], Catchments=[self.catchment],
             FunctionManager=SourceObject(Variables=[]), ConstituentsManagement=SourceObject(Elements=self.elements))
-        variables = {'scenario': SourceObject(Network=network)}
+        variables = {'scenario': SourceObject(Network=network, PluginDataModels=self.plugins)}
         exec(veneer.bundle.OWNERS_SCRIPT, variables)
         return variables['find_owner'](SourceObject(Name=name, ReflectedItem=SourceObject(TargetObject=target)))
 
@@ -1041,7 +1047,11 @@ def _change(*path):
     _change('unit', 'rainfallRunoffModel', 'Wrapper'),
     lambda s: setattr(s.nodes[0], 'NodeModel', _weir(Routing('Plugin.Wrapper'))),
     lambda s: setattr(s.nodes[0], 'FlowPartitioning', SourceObject('Plugin.Partitioning')),
-    lambda s: s.catchment.CatchmentModels.append(SourceObject('Plugin.CatchmentModel'))])
+    lambda s: s.catchment.CatchmentModels.append(SourceObject('Plugin.CatchmentModel')),
+    lambda s: s.link.PluginDataModels.append(SourceObject('Plugin.LinkData')),
+    lambda s: s.link.GroundWaterModels.append(SourceObject('Plugin.Groundwater')),
+    lambda s: setattr(s.nodes[1].NodeModel, 'ForecastModel', SourceObject('Plugin.Forecast')),
+    lambda s: s.plugins.append(SourceObject('Plugin.ScenarioData'))])
 @pytest.mark.parametrize('model', [Runoff, Routing])
 def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, monkeypatch, change, model):
     change(scenario)
@@ -1120,6 +1130,22 @@ def test_manifest(stub, tmp_path):
     assert man['extractor_version'] == 'veneer-py ' + veneer.__version__
     assert datetime.fromisoformat(man['exported_at']).utcoffset().total_seconds() == 0
     assert man['sha256'] == digest.hexdigest()
+
+
+def test_an_unchanged_project_gives_the_same_files(stub, tmp_path, monkeypatch):
+    find_inputs, find_parameters = StubModel.find_inputs, StubModel.find_parameters
+    now = time.time()
+    digests, columns = [], []
+    for step in (1, -1):
+        # veneer-py gives the names in an order that varies from run to run
+        monkeypatch.setattr(StubModel, 'find_inputs', lambda self, m: sorted(find_inputs(self, m))[::step])
+        monkeypatch.setattr(StubModel, 'find_parameters', lambda self, m: sorted(find_parameters(self, m))[::step])
+        monkeypatch.setattr(time, 'time', lambda: now + 100*step)
+        with zipfile.ZipFile(write_bundle(stub, tmp_path/'m.zip', 'Mini')) as z:
+            digests.append(json.loads(z.read('manifest.json'))['sha256'])
+            columns.append({n: gzip.decompress(z.read(n)).splitlines()[0] for n in z.namelist() if n.endswith('.gz')})
+    assert columns[0] == columns[1]
+    assert digests[0] == digests[1]
 
 
 def test_no_zip_is_left_after_a_failure(stub, tmp_path):
@@ -1315,6 +1341,12 @@ def test_private_text_in_the_model_name_stops_the_export(stub, tmp_path):
 def test_ordinary_names_are_fine(stub, tmp_path, user, text):
     stub.user = user; stub.set_param('A', 'note', text)
     write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+def test_an_ordinary_name_that_looks_like_a_drive_folder_and_login_is_refused(stub, tmp_path):
+    stub.user = 'sam'; stub.set_param('A', 'note', 'Zone_B_North_Sam')       # as the README says
+    with pytest.raises(BundleError, match='Zone_B_North_Sam'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
 
 
 def test_login_that_matches_a_place_name_is_fine(stub, tmp_path):

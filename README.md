@@ -84,7 +84,7 @@ If the export can't be complete, it stops with the reason.
 
 It also stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source in Source, then export again. Two things to know about this check:
 
-* A data source, or a folder of them, named exactly like your login is refused, even if it is an ordinary word: with the login `sam`, a data source called `Sam`. Give it a longer name, such as `Sam Creek`.
+* A data source, or a folder of them, named exactly like your login is refused, even if it is an ordinary word: with the login `sam`, a data source called `Sam`. Give it a longer name, such as `Sam Creek`. So is a name that ends with your login and looks like a path, with a single letter for the drive: `Zone_B_North_Sam`.
 * Names that came from files in other folders, such as `D_models_rain_csv`, are not recognised, so check them yourself.
 
 Source can keep the time series and functions of a runoff or routing model that has since been replaced. They have no effect on the model, so they are left out, with a warning.

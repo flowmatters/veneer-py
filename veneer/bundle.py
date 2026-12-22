@@ -93,6 +93,12 @@ def other(target, name):
 def each(target, name):
     return getattr(target, name, None) or []
 
+# Plugins can add models of their own in the PluginDataModels, GroundWaterModels and ForecastModel
+# below. These two are part of Source
+for model in each(scenario, 'PluginDataModels'):
+    check(model, 'RiverSystem.ScenarioSets.RecorderSets.RecorderSetManager',
+          'RiverSystem.ScenarioExplorer.ParameterSet.ParameterSetManager')
+
 network = scenario.Network
 for element in network.ConstituentsManagement.Elements:
     name = 'constituents of %s' % element.DisplayName
@@ -126,6 +132,8 @@ for position, node in enumerate(network.Nodes):
         check_routing(reach.FlowRouting)
     if isinstance(node.NodeModel, GaugeNodeModel):
         owners[node.NodeModel] = ['gauge', position, 'node ' + node.Name]
+        # The type a gauge starts with
+        check(node.NodeModel.ForecastModel, 'RiverSystem.Operations.ForecastModels.TrendForecastModel')
 units = 0
 for c in network.Catchments:
     other(c, 'catchment ' + c.DisplayName)
@@ -145,6 +153,10 @@ for position, link in enumerate(network.Links):
     owners[link] = ['link', position, link.DisplayName]
     check(link, 'RiverSystem.Link')
     check_routing(link.FlowRouting)
+    for model in each(link, 'PluginDataModels'):
+        check(model)
+    for model in each(link, 'GroundWaterModels'):
+        check(model)
     if link.FlowRouting is not None:
         owners[link.FlowRouting] = ['routing', position, link.DisplayName]
 
@@ -308,6 +320,11 @@ class BundleExtractor(SourceExtractor):
         links = self._extract_routing_configuration()
         self._check_uses({'runoff': runoff, 'routing': links, 'link': links})
         self._extract_input_series(set(runoff['time series'].values()))
+
+    def write_csv(self, fn, df):
+        # Without the time in the compressed file, so an unchanged project gives the same files
+        self._ensure()
+        df.to_csv(os.path.join(self.current_dest, fn + '.csv.gz'), compression={'method': 'gzip', 'mtime': 0})
 
     def _current_input_set(self):
         model = self.v.model
@@ -480,8 +497,9 @@ class BundleExtractor(SourceExtractor):
 
         types = _without_repeats(m for m in models if m is not None)
         find = self.v.model
-        inputs = {m: _query('find_inputs', find.find_inputs, m) for m in types}
-        parameters = {m: _query('find_parameters', find.find_parameters, m) for m in types}
+        # Sorted because their order can change from run to run
+        inputs = {m: sorted(_query('find_inputs', find.find_inputs, m)) for m in types}
+        parameters = {m: sorted(_query('find_parameters', find.find_parameters, m)) for m in types}
         either = {m: _without_repeats(inputs[m] + parameters[m]) for m in types}
         members = {m: _query('find_properties', find.find_properties, m) for m in types}
         source = _checked(source, models, members)
