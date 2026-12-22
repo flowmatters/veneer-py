@@ -203,6 +203,8 @@ class StubModel:
             result = _response([u if len(u) == 8 else u + [u[5]] for u in uses])
         elif 'UnaccountedDifferenceMode' in script:
             result = _response(self.stub.gauges)
+        elif 'GetInstructions' in script:
+            result = _response(self.stub.start_changes)
         elif 'GetInputSetItem' in script:
             result = _response([[name, self.stub.used_item()] for name in self.stub.series])
         elif 'InputSets' in script:
@@ -228,6 +230,8 @@ class StubVeneer:
         self.sets_without_data = []
         self.items = None                 # the input sets of each item of a data source, if not one each
         self.parents = {}                 # input set -> its parent
+        self.reloads = None               # the input sets of an item that is reloaded for a run
+        self.start_changes = []
         self.constituent_sources = ['Default']
         self.areas = [('A', 'Forest', 4e6), ('B', 'Forest', 5e6)]
         fed = {'rainfall': [(RAIN, 'rain')], 'pet': [(RAIN, 'rain')]}
@@ -311,8 +315,6 @@ class StubVeneer:
     def used_item(self):
         '''The position of the item Source uses, as Source 6.10 chooses it, or -1.'''
         items = self.item_sets()
-        if len(items) == 1:
-            return 0
         name = self.selected or self.input_sets[0]
         while name is not None:
             for i, sets in enumerate(items):
@@ -369,6 +371,7 @@ class StubVeneer:
         return [{
             'id': '/dataSources/' + self.folders.get(name, name), 'Name': name,
             'Items': [{'Name': '/'.join(sets), 'InputSets': sets, 'Details': details(series),
+                       'ReloadOnRun': sets == self.reloads,
                        'Filename': 'C:\\Users\\%s\\%s.csv' % (self.user, name)}
                       for sets in self.item_sets()]
         } for name, series in self.series.items()]
@@ -649,15 +652,14 @@ def test_series_from_another_input_set_stop_the_export(stub, tmp_path):
 
 
 def test_data_source_without_the_selected_input_set_stops_the_export(stub, tmp_path):
-    stub.input_sets = [DEFAULT, 'Wet', 'Dry']; stub.selected = 'Dry'; stub.sets_without_data = ['Dry']
+    stub.input_sets = [DEFAULT, 'Dry']; stub.selected = 'Dry'; stub.sets_without_data = ['Dry']
     with pytest.raises(BundleError, match='rain.*Dry'):
         extract(stub, tmp_path)
 
 
-def test_a_data_source_for_one_other_input_set_is_used(stub, tmp_path):
-    # Source uses a data source's only item whatever the input set
+def test_a_parent_input_set_supplies_the_series(stub, tmp_path):
     stub.input_sets = [DEFAULT, 'Dry']; stub.selected = 'Dry'; stub.sets_without_data = ['Dry']
-    stub.move_source('rain', 'Weather/rain')
+    stub.parents = {'Dry': DEFAULT}; stub.move_source('rain', 'Weather/rain')
     extract(stub, tmp_path)
     path = '/dataSources/Weather/rain/Dry/rain'
     assert stub.series_requests == [('Weather%252Frain', 'rain', DEFAULT)]
@@ -666,9 +668,10 @@ def test_a_data_source_for_one_other_input_set_is_used(stub, tmp_path):
     assert list(json.loads((tmp_path/'input_series.json').read_text())) == [path]
 
 
-def test_a_parent_input_set_supplies_the_series(stub, tmp_path):
-    stub.input_sets = [DEFAULT, 'Dry', 'Drier']; stub.selected = 'Drier'; stub.sets_without_data = ['Drier']
-    stub.parents = {'Drier': 'Dry'}
+def test_the_nearest_ancestor_with_data_supplies_the_series(stub, tmp_path):
+    stub.input_sets = [DEFAULT, 'Dry', 'Drier', 'Driest']; stub.selected = 'Driest'
+    stub.sets_without_data = ['Drier', 'Driest']
+    stub.parents = {'Driest': 'Drier', 'Drier': 'Dry', 'Dry': DEFAULT}
     extract(stub, tmp_path)
     assert stub.series_requests == [('rain', 'rain', 'Dry')]
 
@@ -1014,8 +1017,11 @@ class SourceObject:
         self.type_name = type_name or self.type_name
         self.__dict__.update(attributes)
 
+    interfaces = ()
+
     def GetType(self):
-        return SourceObject(FullName=self.type_name)
+        return SourceObject(FullName=self.type_name,
+                            GetInterfaces=lambda: [SourceObject(Name=n) for n in self.interfaces])
 
 
 class Runoff(SourceObject):
@@ -1151,6 +1157,108 @@ def test_a_runoff_model_a_generation_model_uses_is_not_called_replaced(scenario,
     assert scenario.owner(runoff, monkeypatch)[0] == 'other'
     generation.GenerationModel.RainfallRunoffModel = scenario.unit.rainfallRunoffModel
     assert scenario.owner(scenario.unit.rainfallRunoffModel, monkeypatch)[0] == 'runoff'
+
+
+# --- What Source changes when a run starts
+
+@pytest.mark.parametrize('change, words', [
+    (['typed', 'Dry', 3], ['input set Dry', '3 changes typed in it', 'Choose another input set']),
+    (['typed', 'Dry', 1], ['1 change typed in it']),
+    (['file', 'Dry', 2], ['input set Dry', '2 changes read from a file', 'Choose another input set']),
+    (['missing', 'Dry', 0], ['input set Dry', "file can't be found", 'Choose another input set']),
+    (['unreadable', 'Dry', 0], ['input set Dry', "changes can't be read", 'Choose another input set']),
+    (['typed', 'Base', 2], ['input set Base', 'which Dry inherits from', '2 changes']),
+    (['missing', 'Base', 0], ['input set Base', 'which Dry inherits from', "file can't be found"]),
+    (['snapshot', '', 0], ['snapshot']),
+    (['operations', '', 0], ['operations']),
+    (['plugin', 'Example.Plugin', 0], ['Example.Plugin'])])
+def test_changes_source_makes_when_a_run_starts_stop_the_export(stub, tmp_path, change, words):
+    stub.input_sets = ['Base', 'Dry']; stub.selected = 'Dry'; stub.start_changes = [change]
+    with pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    assert all(w.lower() in str(e.value).lower() for w in words), str(e.value)
+
+
+def test_every_change_at_the_start_of_a_run_is_reported(stub, tmp_path):
+    stub.start_changes = [['typed', DEFAULT, 1], ['snapshot', '', 0]]
+    with pytest.raises(BundleError, match='1 change.*snapshot'):
+        extract(stub, tmp_path)
+
+
+def test_a_data_source_that_is_reloaded_for_a_run_stops_the_export(stub, tmp_path):
+    stub.input_sets = [DEFAULT, 'Dry']; stub.reloads = ['Dry']
+    extract(stub, tmp_path)                      # Source doesn't use that item here
+    stub.reloads = [DEFAULT]
+    with pytest.raises(BundleError, match='rain.*(?i:reload)') as e:
+        extract(stub, tmp_path)
+    assert 'csv' not in str(e.value)             # nor where its file is
+
+
+class Configuration(SourceObject):
+    """Where an input set's changes come from: text typed in, or a file if it has a Filename."""
+
+    def GetInstructions(self, scenario):
+        if isinstance(self.lines, Exception):
+            raise self.lines
+        return self.lines
+
+
+MISSING = Exception('Reload on Run is set on a parameter set for this file: C:\\secret\\x.txt, but the file does not exist')
+
+
+def _start_changes(sets, current, plugins=(), snapshot=False, operations=False):
+    """
+    What the script finds, for input sets given as
+    name -> (lines or exception, file?, parent, whether the changes are linked to the parent's)
+    """
+    objects = {n: SourceObject(Name=n, ParentInputSet=None) for n in sets}
+    entries = {}
+    for name, (lines, is_file, parent, linked) in sets.items():
+        config = Configuration(lines=lines, **({'Filename': 'x.txt', 'ReloadOnRun': True} if is_file else {}))
+        objects[name].ParentInputSet = objects.get(parent)
+        entries[name] = SourceObject(InputSet=objects[name], Parent=None, Parameters=SourceObject(Configuration=config))
+    for name, (_, _, parent, linked) in sets.items():
+        entries[name].Parent = entries.get(parent) if linked else None
+    manager = SourceObject('RiverSystem.ScenarioExplorer.ParameterSet.ParameterSetManager', interfaces=['IPluginInitialise`1'],
+                           ParameterSets=list(entries.values()))
+    recorder = SourceObject('RiverSystem.Utils.RecorderPlugin', interfaces=['IPluginAfterStep`1'])
+    scenario = SourceObject(
+        AllPluginDataModels=[manager, recorder] + list(plugins),
+        Network=SourceObject(InputSets=list(objects.values())),
+        OperationsMaster=SourceObject(OperationsEnabled=operations),
+        CurrentConfiguration=SourceObject(SnapshotRunningConfiguration=SourceObject(UseSnapshotEnabled=snapshot)))
+    variables = {'scenario': scenario}
+    exec(veneer.bundle.START_CHANGES_SCRIPT % repr(current), variables)
+    return variables['result']
+
+
+@pytest.mark.parametrize('lines, is_file, found', [
+    ([], False, []), (['', '  ', '// Catchments.A = 1', '\t//x'], False, []), ([], True, []), (['// note'], True, []),
+    (['Catchments.A = 1', '// x', 'anything else'], False, [['typed', 'Dry', 2]]),
+    (['# not a comment to Source'], False, [['typed', 'Dry', 1]]),
+    (['// x\nCatchments.A = 1'], False, [['typed', 'Dry', 1]]),
+    (['Catchments.A = 1'], True, [['file', 'Dry', 1]]),
+    (MISSING, True, [['missing', 'Dry', 0]]),
+    (Exception('Access denied: C:\\secret'), True, [['unreadable', 'Dry', 0]]),
+    (Exception('Object reference not set'), False, [['unreadable', 'Dry', 0]])])
+def test_changes_in_the_current_input_set_are_found(lines, is_file, found):
+    assert _start_changes({'Dry': (lines, is_file, None, False)}, 'Dry') == found
+
+
+@pytest.mark.parametrize('linked', [True, False])
+def test_changes_in_the_sets_it_inherits_from_are_found(linked):
+    sets = {'Base': (['a = 1'], False, None, False), 'Mid': ([], False, 'Base', linked),
+            'Dry': (['b = 1', 'c = 1'], False, 'Mid', linked), 'Other': (['d = 1'], False, 'Mid', linked)}
+    assert _start_changes(sets, 'Dry') == [['typed', 'Dry', 2], ['typed', 'Base', 1]]
+    assert _start_changes(sets, 'Mid') == [['typed', 'Base', 1]]
+
+
+def test_other_changes_at_the_start_of_a_run_are_found():
+    sets = {'Dry': ([], False, None, False)}
+    assert _start_changes(sets, 'Dry', snapshot=True) == [['snapshot', '', 0]]
+    assert _start_changes(sets, 'Dry', operations=True) == [['operations', '', 0]]
+    plugins = [SourceObject('Example.' + n, interfaces=[n]) for n in ('IPluginRunStart`1', 'IPluginFinalise`1')]
+    assert _start_changes(sets, 'Dry', plugins=plugins) == [['plugin', 'Example.IPluginRunStart`1', 0]]
 
 
 # --- Analysis type

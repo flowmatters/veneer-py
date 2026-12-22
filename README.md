@@ -87,6 +87,8 @@ It also stops if it would include a file path or your user name, including a pat
 * A data source, or a folder of them, named exactly like your login is refused, even if it is an ordinary word: with the login `sam`, a data source called `Sam`. Give it a longer name, such as `Sam Creek`. So is a name that ends with your login and looks like a path, with a single letter for the drive: `Zone_B_North_Sam`.
 * Names that came from files in other folders, such as `D_models_rain_csv`, are not recognised, so check them yourself.
 
+It stops as well if Source would change the model when a run starts, because the exported values might not be the ones a run uses. That covers changes held by the current input set or one it inherits from, data sources that are reloaded for each run, starting from a snapshot, river operations, and plugins that act during a run. The reason says what to do.
+
 Source can keep the time series and functions of a runoff or routing model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
 
 ## Documentation and Training

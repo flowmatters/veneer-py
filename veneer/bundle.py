@@ -228,8 +228,8 @@ for f, function in enumerate(network.FunctionManager.Functions):
 '''
 
 # Lists the name of each data source, with the position of the item (the set of time series) it
-# gives an input set, or -1 for none. An item needn't be for that input set: Source also uses
-# one for a parent of the input set, or the only item there is.
+# gives an input set, or -1 for none. An item needn't be for that input set: if none is, Source
+# uses one for its nearest ancestor that has one.
 USED_ITEMS_SCRIPT = '''
 network = scenario.Network
 input_set = [s for s in network.InputSets if s.Name == %s][0]
@@ -237,6 +237,76 @@ result = []
 for group in network.DataManager.DataGroups:
     used = group.GetInputSetItem(input_set)
     result.append([group.Name, ([i for i, item in enumerate(group.InputSetItems) if item is used] + [-1])[0]])
+'''
+
+# Lists what Source changes in the model when a run starts, which the saved values don't show, as
+# [kind, name, count of changes]. The kinds are
+#   typed, file: changes in the input set, or one it inherits from, typed in or read from a file
+#   missing, unreadable: that input set's file isn't there, or its changes can't be read
+#   snapshot, operations: the run starts from a saved state, or uses operations data
+#   plugin: a plugin acts during a run, on what can't be told
+#
+# GetInstructions gives the lines a run applies. Lines starting with // are comments. The changes
+# of the parent input set count even if they aren't linked to this set's: Source 6.10 then leaves
+# them out of a run, but they would be linked again if the set were edited.
+START_CHANGES_SCRIPT = '''
+input_set = [s for s in scenario.Network.InputSets if s.Name == %s][0]
+result = []
+seen = []
+
+def once(item):
+    if item is None or any(x is item for x in seen):
+        return False
+    seen.append(item)
+    return True
+
+def look_in_entry(entry):
+    if not once(entry):
+        return
+    name = entry.InputSet.Name
+    from_file = False
+    try:
+        config = entry.Parameters.Configuration
+        from_file = hasattr(config, 'Filename') and config.ReloadOnRun
+        lines = [l.strip() for text in config.GetInstructions(scenario) for l in text.splitlines()]
+        changes = [l for l in lines if l and not l.startswith('//')]
+        if changes:
+            result.append(['file' if from_file else 'typed', name, len(changes)])
+    except Exception as e:
+        result.append(['missing' if from_file and 'not exist' in str(e) else 'unreadable', name, 0])
+    look_in_entry(entry.Parent)
+
+def look_in_set(s):
+    if not once(s):
+        return
+    for entry in entries:
+        if entry.InputSet is s or entry.InputSet.Name == s.Name:
+            look_in_entry(entry)
+    look_in_set(s.ParentInputSet)
+
+models = list(scenario.AllPluginDataModels)
+entries = [entry for m in models
+           if m.GetType().FullName == 'RiverSystem.ScenarioExplorer.ParameterSet.ParameterSetManager'
+           for entry in m.ParameterSets]
+look_in_set(input_set)
+
+if scenario.CurrentConfiguration.SnapshotRunningConfiguration.UseSnapshotEnabled:
+    result.append(['snapshot', '', 0])
+if scenario.OperationsMaster.OperationsEnabled:
+    result.append(['operations', '', 0])
+
+# The part of Source itself that acts during a run. Apart from the input sets' changes, seen
+# above, it only records or reports, or takes or uses snapshots
+known = ['RiverSystem.' + name for name in (
+    'ScenarioExplorer.ParameterSet.ParameterSetManager', 'ScenarioSets.RecorderSets.RecorderSetManager',
+    'Utils.RecorderPlugin', 'SnapshotManagement.ScenarioSnapshotManager',
+    'Management.ExpressionBuilder.CustomFunctionProvider', 'Catchments.ReportingRegionDataCollector',
+    'Metadata.RunMetaDataCollector', 'Metadata.Calibration.CalibrationRunResultsCollector')]
+acts = ['IPlugin' + name + '`1' for name in (
+    'PreInitialise', 'Initialise', 'RunStart', 'BeforeStep', 'Step', 'AfterStep')]
+for m in models:
+    if m.GetType().FullName not in known and any(i.Name in acts for i in m.GetType().GetInterfaces()):
+        result.append(['plugin', m.GetType().FullName, 0])
 '''
 
 # Stops Source saving the results or log of a run to files, usually beside the project, and
@@ -325,6 +395,7 @@ class BundleExtractor(SourceExtractor):
         self.progress('Getting data sources')
         self.data_sources = _query('data_sources', self.v.data_sources)
         self.input_set = self._current_input_set()
+        self._check_start_changes()
         self.used_items = self._used_items()
 
         self._extract_run_configuration()
@@ -353,6 +424,38 @@ class BundleExtractor(SourceExtractor):
             raise BundleError('The project has %d input sets named %s, not one' % (len(alike), name))
         return name
 
+    def _check_start_changes(self):
+        '''Refuse a project whose values Source changes when a run starts, saying how.'''
+        model = self.v.model
+        script = model._init_script() + START_CHANGES_SCRIPT % _unicode_literal(self.input_set)
+        response = _query('changes made when a run starts', model._safe_run, script)['Response']
+
+        problems = []
+        for kind, name, count in model.simplify_response(response) or []:
+            changes = '%d change%s' % (count, '' if count == 1 else 's')
+            where = 'input set %s' % name
+            if name != self.input_set:
+                where += ', which %s inherits from,' % self.input_set
+            other_set = 'Choose another input set in Source, or '
+            save = ' and save the project under a new name'
+            problems.append({
+                'typed': '%s has %s typed in it. %sapply the changes to the model, clear them from the input set%s' % (
+                    where, changes, other_set, save),
+                'file': '%s has %s read from a file. %sapply the changes to the model, remove the file from the '
+                        'input set%s' % (where, changes, other_set, save),
+                'missing': '%s reads changes from a file, and the file can\'t be found. %sremove the file from the '
+                           'input set if its changes aren\'t needed%s' % (where, other_set, save),
+                'unreadable': 'in %s, the changes can\'t be read. %sclear them from the input set if they aren\'t '
+                              'needed%s' % (where, other_set, save),
+                'snapshot': 'the run is set to start from a snapshot (a saved state). Turn that off in Source',
+                'operations': 'the scenario is set up for river operations, which can replace inputs. Turn that '
+                              'off in Source',
+                'plugin': 'the plugin model %s acts during a run, and the export can\'t tell what it changes' % name,
+            }[kind])
+        if problems:
+            raise BundleError('Source would change the model when a run starts, so the exported values might not be '
+                              'the ones a run uses: %s' % '; '.join(problems))
+
     def _used_items(self):
         '''The position of the item of each data source that Source uses, or -1.'''
         model = self.v.model
@@ -378,6 +481,8 @@ class BundleExtractor(SourceExtractor):
             'scenario': get('scenario.Name'),
             'analysis_type': self.analysis_type,
             'input_set': self.input_set,
+            # Dates only, here and in _input_series, as only daily models can be imported. Hourly
+            # support needs times in the bundle format.
             # Formatted by Source: str() of a date depends on the computer's locale
             'start_date': get(config + 'StartDate.ToString("yyyy-MM-dd")'),
             'end_date': get(config + 'EndDate.ToString("yyyy-MM-dd")'),
@@ -620,7 +725,7 @@ class BundleExtractor(SourceExtractor):
     def _series_summary(self, path, group, item):
         '''Veneer's summary of a series, and the name of an input set it gives that series for.'''
         matches = [
-            (detail['TimeSeries'], input_set)
+            (detail['TimeSeries'], input_set, source['Items'][used].get('ReloadOnRun', True))
             for source, used in zip(self.data_sources, self.used_items)
             if source['id'] == DATA_SOURCE_PREFIX + group and used >= 0
             for input_set in self._name_for_item(source['Items'], used)
@@ -628,7 +733,12 @@ class BundleExtractor(SourceExtractor):
         if len(matches) != 1:
             raise BundleError('%s: data source %s has %d series of that name in input set %s, not one' % (
                 path, group, len(matches), self.input_set))
-        return matches[0]
+        summary, input_set, reloads = matches[0]
+        if reloads:
+            raise BundleError('Data source %s is set to reload its file when a run starts, so the exported values '
+                              'might not be the ones a run uses. Turn off Reload on Run for it in Source, check its '
+                              'values and save the project under a new name' % group)
+        return summary, input_set
 
     def _name_for_item(self, items, used):
         '''
