@@ -87,7 +87,22 @@ It also stops if it would include a file path or your user name, including a pat
 * A data source, or a folder of them, named exactly like your login is refused, even if it is an ordinary word: with the login `sam`, a data source called `Sam`. Give it a longer name, such as `Sam Creek`. So is a name that ends with your login and looks like a path, with a single letter for the drive: `Zone_B_North_Sam`.
 * Names that came from files in other folders, such as `D_models_rain_csv`, are not recognised, so check them yourself.
 
-It stops as well if Source would change the model when a run starts, because the exported values might not be the ones a run uses. That covers changes held by the current input set or one it inherits from, data sources that are reloaded for each run, starting from a snapshot, river operations, and plugins that act during a run. The reason says what to do.
+The exported values must be the ones a run in Source would use, so what happens when a run starts matters too.
+
+**Data sources set to reload their file on each run (Reload on Run).** With `--project`, the ones the export needs are reloaded from their files first, as a run does, and the command says which. The files must be where the project expects them. It stops if a file is missing, can't be read, no longer has the series the project uses or doesn't cover the period of the run, or if the series come from another scenario instead of a file. With `--port`, the open project is left alone and the export stops: reload the data source in Source and turn off Reload on Run for it, or close Source and use `--project`.
+
+**Other changes at the start of a run.** The export stops, and says what to do, if:
+
+* the current input set, or one it inherits from, holds changes to the model, typed in or read from a file, or its file is missing or can't be read;
+* the run starts from a snapshot;
+* the scenario is set up for river operations;
+* a plugin that isn't part of Source itself acts during a run.
+
+**Input sets.** The export uses the project's current input set. It stops if:
+
+* a data source the model uses has no data for that input set, or for any it inherits from;
+* the data can't be told apart by name: two input sets have names that differ only in characters such as `#` or `:`, or every input set of the data in use is also given to other data in the same data source;
+* Veneer and Source don't list the same data sources. Close and reopen the project, then try again.
 
 Source can keep the time series and functions of a runoff or routing model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
 

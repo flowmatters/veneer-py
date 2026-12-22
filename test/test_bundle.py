@@ -205,6 +205,11 @@ class StubModel:
             result = _response(self.stub.gauges)
         elif 'GetInstructions' in script:
             result = _response(self.stub.start_changes)
+        elif '.Reload(' in script:
+            self.stub.events.append('reload %s' % script.split('DataGroups[')[1].split(']')[0])
+            result = _response(self.stub.reload_answer)
+            for series in self.stub.series.values():
+                series.update(self.stub.reload_values)
         elif 'GetInputSetItem' in script:
             result = _response([[name, self.stub.used_item()] for name in self.stub.series])
         elif 'InputSets' in script:
@@ -231,6 +236,8 @@ class StubVeneer:
         self.items = None                 # the input sets of each item of a data source, if not one each
         self.parents = {}                 # input set -> its parent
         self.reloads = None               # the input sets of an item that is reloaded for a run
+        self.reload_answer = ['reloaded', 0]
+        self.reload_values = {}           # series -> its values once reloaded
         self.start_changes = []
         self.constituent_sources = ['Default']
         self.areas = [('A', 'Forest', 4e6), ('B', 'Forest', 5e6)]
@@ -1185,13 +1192,130 @@ def test_every_change_at_the_start_of_a_run_is_reported(stub, tmp_path):
         extract(stub, tmp_path)
 
 
-def test_a_data_source_that_is_reloaded_for_a_run_stops_the_export(stub, tmp_path):
+def _reload(stub, dest):
+    BundleExtractor(stub, str(dest), allow_changes_in_memory=True).extract_source_config()
+
+
+def test_a_data_source_that_is_reloaded_for_a_run_stops_the_export_of_an_open_project(stub, tmp_path):
     stub.input_sets = [DEFAULT, 'Dry']; stub.reloads = ['Dry']
     extract(stub, tmp_path)                      # Source doesn't use that item here
     stub.reloads = [DEFAULT]
-    with pytest.raises(BundleError, match='rain.*(?i:reload)') as e:
+    with pytest.raises(BundleError, match='rain.*Reload it in Source.*turn off Reload on Run.*close Source.*project file') as e:
         extract(stub, tmp_path)
     assert 'csv' not in str(e.value)             # nor where its file is
+    assert stub.events == []
+
+
+def test_a_data_source_that_is_reloaded_for_a_run_is_reloaded_if_allowed(stub, tmp_path, caplog):
+    stub.reloads = [DEFAULT]; stub.reload_values = {'rain': [4.0, 5.0, 6.0]}
+    with caplog.at_level('INFO', logger='veneer.bundle'):
+        _reload(stub, tmp_path)
+    assert stub.events == ['reload 0']           # once, though it has two uses
+    assert read(tmp_path, 'input_series')['/dataSources/rain/%s/rain' % DEFAULT].tolist() == [4.0, 5.0, 6.0]
+    message, = [r.getMessage() for r in caplog.records if r.name == 'veneer.bundle']
+    assert 'Reloaded' in message and 'rain' in message and 'csv' not in message
+
+
+def test_only_exported_data_sources_that_reload_are_reloaded(stub, tmp_path, caplog):
+    stub.series = dict([('unused', {'x': [0.0, 0.0, 0.0]})] + list(stub.series.items()))
+    stub.reloads = [DEFAULT]
+    _reload(stub, tmp_path/'a')
+    assert stub.events == ['reload 1']
+    stub.events.clear(); stub.reloads = None
+    _reload(stub, tmp_path/'b')
+    assert stub.events == []
+
+
+def test_the_summary_is_read_again_after_a_reload(stub, tmp_path):
+    stub.reloads = [DEFAULT]
+    listed = stub.data_sources
+    def now():
+        sources = listed()
+        if not stub.events:                      # before the reload, another period
+            for item in sources[0]['Items']:
+                item['Details'][0]['TimeSeries']['EndDate'] = '01/02/2007 00:00:00'
+        return sources
+    stub.data_sources = now
+    _reload(stub, tmp_path)
+
+
+def test_series_matched_by_position_to_another_name_give_a_warning(stub, tmp_path, caplog):
+    stub.reloads = [DEFAULT]; stub.reload_answer = ['reloaded', 2]
+    with caplog.at_level('INFO', logger='veneer.bundle'):
+        _reload(stub, tmp_path)
+    record, = [r for r in caplog.records if r.name == 'veneer.bundle']
+    assert record.levelname == 'WARNING' and 'rain' in record.getMessage() and '2 ' in record.getMessage()
+
+
+@pytest.mark.parametrize('answer, words', [
+    ('missing', "can't be found"), ('unreadable', "can't be read"), ('period', "doesn't cover"),
+    ('other', 'not from a file')])
+def test_a_data_source_that_cannot_be_reloaded_stops_the_export(stub, tmp_path, answer, words):
+    stub.reloads = [DEFAULT]; stub.reload_answer = [answer, 0]
+    with pytest.raises(BundleError, match='rain') as e:
+        _reload(stub, tmp_path)
+    assert words in str(e.value) and 'csv' not in str(e.value)
+
+
+@pytest.mark.parametrize('answer', [None, ['new kind', 0]])
+def test_an_unknown_answer_to_a_reload_stops_the_export(stub, tmp_path, answer):
+    stub.reloads = [DEFAULT]; stub.reload_answer = answer
+    with pytest.raises(BundleError, match='rain'):
+        _reload(stub, tmp_path)
+
+
+def test_changes_in_memory_are_allowed_only_on_request(stub, tmp_path):
+    stub.reloads = [DEFAULT]
+    with pytest.raises(BundleError, match='Reload on Run'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert stub.events == [] and not list(tmp_path.iterdir())
+    write_bundle(stub, tmp_path/'m.zip', 'Mini', allow_changes_in_memory=True)
+    assert stub.events == ['reload 0']
+
+
+def _run_reload(monkeypatch, tmp_path, error=None, exists=True, flags=(True,), names=('rain',), period=(1, 9),
+                kind='FileCentralDataSource'):
+    """Runs the script on a data source with a series for each flag. Returns its answer, and the reloads."""
+    def series(name):
+        return SourceObject(TimeSeries=SourceObject(name=name, Start=period[0], EffectiveEnd=period[1]))
+    data = [SourceObject(DataInformation=SourceObject(ReloadOnRun=f), Data=series('rain')) for f in flags]
+    info = SourceObject('Some.' + kind, FullFilePath='D:\\secret\\x.csv')
+    item = SourceObject(DataSource=SourceObject(Data=data, SourceInformation=info))
+    calls = []
+
+    def reload(*args):
+        calls.append(args + (info.ProjectPath,))
+        if error:
+            raise error
+        for d, name in zip(data, names):
+            d.Data = series(name)
+    input_set = SourceObject(Name='Dry')
+    group = SourceObject(GetInputSetItem=lambda s: item if s is input_set else None, Reload=reload)
+    scenario = SourceObject(
+        RiverSystemProject=SourceObject(FullFilename='D:\\models\\Mini.rsproj'),
+        CurrentConfiguration=SourceObject(StartDate=1, EndDate=9),
+        Network=SourceObject(InputSets=[input_set], DataManager=SourceObject(DataGroups=[None, group])))
+    system = SourceObject(File=SourceObject(Exists=lambda path: exists),
+                          Path=SourceObject(GetDirectoryName=lambda path: path.rpartition('\\')[0]))
+    monkeypatch.setitem(sys.modules, 'System', SourceObject(IO=system))
+    monkeypatch.setitem(sys.modules, 'System.IO', system)
+    variables = {'scenario': scenario}
+    exec(veneer.bundle.RELOAD_SCRIPT % (repr('Dry'), 1), variables)
+    assert calls in ([], [(scenario, input_set, True, None, 'D:\\models\\')])
+    return variables['result'], len(calls)
+
+
+def test_what_a_reload_finds(monkeypatch, tmp_path):
+    def run(**options):
+        return _run_reload(monkeypatch, tmp_path, **options)
+    assert run() == (['reloaded', 0], 1)
+    assert run(flags=(True, False), names=('snow', 'snow')) == (['reloaded', 1], 1)
+    assert run(flags=(False,)) == (['unchanged', 0], 0)
+    assert run(period=(0, 10)) == (['reloaded', 0], 1)
+    assert run(period=(2, 9)) == run(period=(1, 8)) == (['period', 0], 1)
+    assert run(error=Exception('D:\\secret'), exists=False) == (['missing', 0], 1)
+    assert run(error=Exception('D:\\secret')) == (['unreadable', 0], 1)
+    assert run(kind='ScenarioCentralDataSource') == (['other', 0], 0)
 
 
 class Configuration(SourceObject):
@@ -1599,6 +1723,15 @@ def test_command_uses_an_open_project_without_stopping_it(started, tmp_path):
     assert started == [('connect', 9950)]
     with zipfile.ZipFile(tmp_path/'m.zip') as z:
         assert json.loads(z.read('manifest.json'))['model_name'] == 'Trial'
+
+
+def test_command_reloads_data_only_in_a_project_it_opened(stub, started, tmp_path, capsys, caplog):
+    stub.reloads = [DEFAULT]
+    assert main(['--port', '9950', '--out', str(tmp_path/'m.zip')]) == 1
+    assert 'Reload on Run' in capsys.readouterr().err and stub.events == []
+    assert main(_project_args(tmp_path)) == 0
+    assert stub.events == ['reload 0']
+    assert 'Reloaded' in caplog.text             # shown to whoever runs the command
 
 
 def test_an_open_project_that_was_never_saved_needs_a_name(stub, started, tmp_path, capsys):
