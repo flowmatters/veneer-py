@@ -66,6 +66,31 @@ To get help on a specific command, put a `?` after the full method name, such as
 v.retrieve_multiple_time_series?
 ```
 
+## Export for Ockwa
+
+`veneer.bundle` writes a model's network, runoff and routing configuration, input time series and run period to one zip file that Ockwa can import:
+
+```
+python -m veneer.bundle --project ExampleProject.rsproj --veneer-exe FlowMatters.Source.VeneerCmd.exe --out ExampleProject.zip
+```
+
+* `--with-results` also runs the model and includes the daily flow of each link, for checking the imported model. It needs a daily model set to run as a single analysis.
+* `--port 9876`, in place of `--project` and `--veneer-exe`, exports the project already open in Source, with Veneer running and scripts allowed. **This switches off Source's assurance rules in the open project**, so don't save the project afterwards unless you want that. `--with-results` isn't available, because it would change what the project records and clear its runs.
+* `--model-name` names the model. The default is the project file's name.
+
+With `--project`, the command opens the project, changes it in memory only and closes it without saving. That includes switching off any automatic saving of results, so `--with-results` leaves no files beside the project.
+
+If the export can't be complete, it stops with the reason. Two reasons need a change in Source:
+
+* **Private text.** The export stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source. Other names that came from file names, such as `D_models_rain_csv`, are not recognised, so check them yourself.
+* **Leftovers from replaced models.** Source can keep the time series and functions of a model that has since been replaced. With the project open, remove them as below, then save the project:
+
+```python
+from veneer import Veneer
+from veneer.bundle import clear_leftover_uses
+print(clear_leftover_uses(Veneer(port=9876)))   # lists what was removed
+```
+
 ## Documentation and Training
 
 Reference docs are at [https://flowmatters.github.io/veneer-py](https://flowmatters.github.io/veneer-py).

@@ -6,14 +6,21 @@ with model elements is tested too.
 '''
 import ast
 import gzip
+import hashlib
+import io
 import json
 import re
+import tempfile
+import zipfile
 from datetime import datetime
+from urllib.parse import unquote
 
 import pandas as pd
 import pytest
 
-from veneer.bundle import BundleError, BundleExtractor
+import veneer
+import veneer.manage
+from veneer.bundle import BundleError, BundleExtractor, clear_leftover_uses, main, write_bundle
 from veneer.server_side import VeneerNetworkElementActions
 from veneer.utils import simplify_response
 
@@ -157,11 +164,13 @@ class StubModel:
         config = 'scenario.CurrentConfiguration.'
         return {
             'scenario.Name': 'Scenario 1',
+            config + 'GetType().FullName': self.stub.analysis[0],
+            config + 'Name': self.stub.analysis[1],
             'scenario.Network.DefaultInputSet.Name': self.stub.input_sets[0],
             config + 'StartDate.ToString("yyyy-MM-dd")': '2007-01-01',
-            config + 'EndDate.ToString("yyyy-MM-dd")': '2007-01-03',
+            config + 'EndDate.ToString("yyyy-MM-dd")': self.stub.end_date,
             config + 'TimeStep.Name': 'Daily',
-            config + 'TimeStep.GetTimeSpan().TotalSeconds': 86400.0,
+            config + 'TimeStep.GetTimeSpan().TotalSeconds': self.stub.timestep_seconds,
         }[expression]
 
     def _init_script(self, namespace=None):
@@ -170,7 +179,12 @@ class StubModel:
     def _safe_run(self, script):
         self.scripts.append(script)
         result = None
-        if 'Usages' in script:
+        if 'RemoveUsage' in script:
+            result = _response(self.stub.leftovers)
+        elif 'AutoExport' in script:
+            self.stub.events.append('stop saving results')
+            result = _response(self.stub.still_saving)
+        elif 'Usages' in script:
             uses = list(self.stub.other_uses)
             for kind, rows in (('runoff', self.stub.runoff), ('routing', self.stub.links)):
                 for position, row in enumerate(rows):
@@ -178,11 +192,13 @@ class StubModel:
                         # A link's own properties are reached through its routing model
                         owner = 'link' if prop.startswith('link.') else kind
                         return [what, owner, position, ' / '.join(row.names), prop.split('.')[-1], name, same]
-                    uses += [use('time series', prop, '%s/%s' % fed_by, fed_by not in self.stub.mismatched)
+                    uses += [use('time series', prop, self.stub.shown(*fed_by), fed_by not in self.stub.mismatched)
+                             + ['%s/%s' % fed_by]
                              for prop, series in row.series.items() for fed_by in series]
                     uses += [use('function', prop, name)
                              for prop, names in row.functions.items() for name in names.split(',')]
-            result = _response(uses)
+            # The last item tells apart time series, or functions, of one name
+            result = _response([u if len(u) == 8 else u + [u[5]] for u in uses])
         elif 'UnaccountedDifferenceMode' in script:
             result = _response(self.stub.gauges)
         elif 'InputSets' in script:
@@ -193,6 +209,10 @@ class StubModel:
 class StubVeneer:
     double_escape_slashes = True
     user = 'STUB_USER'
+    host_exe = 'C:\\Program Files\\Source\\Veneer.exe'
+    project = 'D:\\Flow Models\\Trial 2\\Mini.rsproj'
+    source_version = '6.10.0.1'
+    link_names = ['link 1']
 
     def __init__(self):
         self.network_json = {'type': 'FeatureCollection', 'features': [
@@ -219,6 +239,16 @@ class StubVeneer:
         self.mismatched = set()
         self.other_uses = []
         self.gauges = []                  # [position, name, mode as text]
+        self.analysis = ('RiverSystem.MultiRunning.SingleConfiguration', 'Single analysis')
+        self.end_date = '2007-01-03'
+        self.timestep_seconds = 86400.0
+        self.leftovers = []
+        self.still_saving = []
+        self.events = []
+        self.run_status = 'RunSuccess'
+        self.results = [('link 1', 'Downstream Flow Volume', [10.0, 20.0, 30.0]),
+                        ('Outlet', 'Downstream Flow Volume', [11.0, 21.0, 31.0]),
+                        ('link 1', 'Downstream Flow Volume Lost', [0.0, 0.0, 0.0])]
         self.failing = set()
         self.tabulating = None
         self.series_requests = []
@@ -226,6 +256,7 @@ class StubVeneer:
         self.model = StubModel(self)
         self.model.simulation = Namespace()
         self.model.simulation.current_input_set = lambda: self.selected
+        self.model.simulation.clear_recorder_sets = lambda: self.events.append('clear recorder sets')
         self.model.catchment = Namespace()
         self.model.catchment.get_functional_unit_types = lambda: [fu for _, fu, _ in self.areas]
         self.model.catchment.functional_units = StubUnits(self)
@@ -259,7 +290,46 @@ class StubVeneer:
             {'id': '/network/nodes/9', 'type': 'Feature', 'geometry': None,
              'properties': {'name': name, 'feature_type': 'node', 'icon': icon}})
 
+    def set_param(self, catchment, name, value):
+        self.model.types['M']['parameters'].append(name)
+        for row in self.runoff:
+            row.values[name] = value if row.names[0] == catchment else ''
+
+    def shown(self, source, series):
+        return '%s/%s' % (self.folders.get(source, source), series)
+
     # --- Veneer
+
+    def status(self):
+        self.check('status')
+        return {'HostExe': self.host_exe, 'ProjectFullFilename': self.project, 'User': self.user,
+                'ProjectFile': self.project and self.project.split('\\')[-1],
+                'SourceVersion': self.source_version, 'Version': 20261104}
+
+    def drop_all_runs(self):
+        self.events.append('drop runs')
+
+    def configure_recording(self, enable=[], disable=[]):
+        self.events.append(('record', enable, disable))
+
+    def run_model(self, **kwargs):
+        assert not kwargs                 # the project's own period
+        self.check('run_model')
+        self.events.append('run')
+        return 302, 'runs/1'
+
+    def retrieve_run(self, run='latest'):
+        return self.results and {'Status': self.run_status, 'Results': [
+            {'NetworkElement': n, 'RecordingElement': v, 'RecordingVariable': v,
+             'TimeSeriesUrl': str(i)} for i, (n, v, _) in enumerate(self.results)]}
+
+    def retrieve_multiple_time_series(self, run_data=None, criteria={}, name_fn=None):
+        found = [(name_fn(r), self.results[int(r['TimeSeriesUrl'])][2]) for r in run_data['Results']]
+        df = pd.DataFrame(dict(found), index=[datetime(2007, 1, d) for d in (1, 2, 3)][:len(found[0][1])])
+        df.attrs['units'] = {n: self.result_units for n, _ in found}
+        return df
+
+    result_units = 'm\u00b3'
 
     def retrieve_json(self, url):
         assert url == '/network'
@@ -772,7 +842,7 @@ def test_functions_cover_parameters_and_inputs(stub, tmp_path):
 def test_run_config(stub, tmp_path):
     extract(stub, tmp_path)
     assert json.loads((tmp_path/'run_config.json').read_text()) == {
-        'scenario': 'Scenario 1', 'input_set': 'Default Input Set',
+        'scenario': 'Scenario 1', 'input_set': 'Default Input Set', 'analysis_type': stub.analysis[0],
         'start_date': '2007-01-01', 'end_date': '2007-01-03',
         'time_step': 'Daily', 'timestep_seconds': 86400}
 
@@ -788,3 +858,414 @@ def test_unsupported_nodes_do_not_stop_the_export(stub, tmp_path):
     stub.add_node('Dam', icon='/resources/StorageNodeModel')
     extract(stub, tmp_path)          # reported by the importer from network.json
     assert 'Dam' in (tmp_path/'network.json').read_text()
+
+
+# --- Uses of time series and functions
+
+
+def test_a_series_recorded_twice_on_one_input_is_one_use(stub, tmp_path):
+    stub.runoff[1].series['pet'] = [(RAIN, 'rain'), (RAIN, 'rain')]
+    extract(stub, tmp_path)
+    assert set(read(tmp_path, 'rr-inputs-M')['pet']) == {'/dataSources/rain/Default Input Set/rain'}
+
+
+def test_two_series_of_one_name_are_told_apart_by_folder(stub, tmp_path):
+    stub.series['rain2'] = {'rain': [0.0, 0.0, 0.0]}
+    stub.move_source('rain', 'North/rain'); stub.move_source('rain2', 'South/rain')
+    stub.runoff[1].series['pet'] = [(RAIN, 'rain'), ('rain2', 'rain')]
+    with pytest.raises(BundleError, match='several time series apply: North/rain/rain, South/rain/rain'):
+        extract(stub, tmp_path)
+
+
+def test_two_series_that_look_the_same_are_still_two(stub, tmp_path):
+    stub.series['rain2'] = {'rain': [0.0, 0.0, 0.0]}
+    stub.move_source('rain', 'North/rain'); stub.move_source('rain2', 'North/rain')
+    stub.links[0].series = {'link.RainFall': [(RAIN, 'rain'), ('rain2', 'rain')]}
+    with pytest.raises(BundleError, match='RainFall of link 1: several time series'):
+        extract(stub, tmp_path)
+
+
+def test_scripts_name_series_with_their_folders(stub, tmp_path):
+    extract(stub, tmp_path)
+    script = next(s for s in stub.model.scripts if 'Usages' in s)
+    assert 'path_of(group)' in script and 'folder.Parent' in script
+
+
+def _leftover(element, prop, name='rain/rain', what='time series'):
+    return [what, 'gone', -1, element, prop, name, True, name]
+
+
+def test_uses_left_by_replaced_models_stop_the_export(stub, tmp_path):
+    stub.other_uses = [_leftover('unit %d' % i, 'pet') for i in range(200)] + [
+        _leftover('old model', 'k', '$f', 'function')]
+    with pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    message = str(e.value)
+    assert '200 uses of time series rain/rain' in message and 'pet of unit 0' in message
+    assert '1 use of function $f' in message and 'k of old model' in message
+    assert 'no longer in the model' in message and 'clear_leftover_uses' in message
+    assert 'unit 150' not in message                # summarised, not listed one by one
+    assert "doesn't cover" not in message
+
+
+def test_leftover_uses_are_cleared_only_on_request(stub, tmp_path):
+    stub.leftovers = ['Rainfall of old model: rain/rain']
+    extract(stub, tmp_path)
+    assert not any('RemoveUsage' in s for s in stub.model.scripts)
+    assert clear_leftover_uses(stub) == ['Rainfall of old model: rain/rain']
+
+
+# --- Analysis type
+
+
+def test_the_analysis_type_is_recorded(stub, tmp_path, caplog):
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    assert json.loads((tmp_path/'run_config.json').read_text())['analysis_type'] == stub.analysis[0]
+    assert not caplog.records
+
+
+def test_any_other_analysis_type_is_exported_with_a_warning(stub, tmp_path, caplog):
+    stub.analysis = ('RiverSystem.Other.WarmupConfiguration', 'Run with warm up')
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    message, = [r.getMessage() for r in caplog.records]
+    assert 'Run with warm up' in message and 'single' in message
+    assert json.loads((tmp_path/'run_config.json').read_text())['analysis_type'] == stub.analysis[0]
+
+
+def test_results_need_a_single_run(stub, tmp_path):
+    stub.analysis = ('RiverSystem.Other.WarmupConfiguration', 'Run with warm up')
+    with pytest.raises(BundleError, match='Run with warm up'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    assert 'run' not in stub.events and not list(tmp_path.iterdir())
+
+
+# --- The zip
+
+
+@pytest.fixture
+def temp_folders(tmp_path_factory, monkeypatch):
+    """The folder in which temporary folders are made."""
+    folder = tmp_path_factory.mktemp('temporary')
+    monkeypatch.setattr(tempfile, 'tempdir', str(folder))
+    return folder
+
+
+def test_bundle_lists_its_files(stub, tmp_path):
+    out = write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert out == tmp_path/'m.zip'
+    with zipfile.ZipFile(out) as z:
+        man = json.loads(z.read('manifest.json'))
+        assert man['schema_version'] == '2.0.0' and man['source_version'] == stub.source_version
+        assert man['files'] == sorted(set(z.namelist()) - {'manifest.json'})
+
+
+def test_manifest(stub, tmp_path):
+    with zipfile.ZipFile(write_bundle(stub, tmp_path/'m.zip', 'Mini')) as z:
+        man = json.loads(z.read('manifest.json'))
+        digest = hashlib.sha256()
+        for name in man['files']:
+            digest.update(name.encode() + b'\0')
+        for name in man['files']:
+            digest.update(z.read(name))
+    assert set(man) == {'schema_version', 'model_name', 'source_version', 'veneer_version',
+                        'extractor_version', 'exported_at', 'sha256', 'files'}
+    assert man['model_name'] == 'Mini' and man['veneer_version'] == '20261104'
+    assert man['extractor_version'] == 'veneer-py ' + veneer.__version__
+    assert datetime.fromisoformat(man['exported_at']).utcoffset().total_seconds() == 0
+    assert man['sha256'] == digest.hexdigest()
+
+
+def test_no_zip_is_left_after_a_failure(stub, tmp_path):
+    stub.fail('tabulate_inputs')
+    with pytest.raises(BundleError):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(tmp_path.glob('*.zip*'))
+
+
+def test_an_existing_zip_survives_a_failed_export(stub, tmp_path):
+    (tmp_path/'m.zip').write_bytes(b'old'); stub.fail('tabulate_inputs')
+    with pytest.raises(BundleError):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert (tmp_path/'m.zip').read_bytes() == b'old'
+
+
+def test_a_failure_while_zipping_leaves_nothing(stub, tmp_path, monkeypatch):
+    def disk_full(*args, **kwargs):
+        raise OSError('disk full')
+    (tmp_path/'m.zip').write_bytes(b'old')
+    monkeypatch.setattr(zipfile.ZipFile, 'write', disk_full)
+    with pytest.raises(BundleError, match='disk full'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert [p.name for p in tmp_path.iterdir()] == ['m.zip'] and (tmp_path/'m.zip').read_bytes() == b'old'
+
+
+def test_the_temporary_folder_is_removed(stub, tmp_path, temp_folders):
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(temp_folders.iterdir())
+    stub.fail('tabulate_inputs')
+    with pytest.raises(BundleError):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(temp_folders.iterdir())
+
+
+def test_each_export_starts_from_an_empty_folder(stub, tmp_path):
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    for row in stub.runoff:
+        row.model, row.series, row.functions = 'Bare', {}, {}
+    with zipfile.ZipFile(write_bundle(stub, tmp_path/'m.zip', 'Mini')) as z:
+        assert 'rr-Bare.csv.gz' in z.namelist() and 'rr-M.csv.gz' not in z.namelist()
+
+
+# --- Results
+
+
+def test_results_are_optional(stub, tmp_path):
+    names = zipfile.ZipFile(write_bundle(stub, tmp_path/'a.zip', 'M', with_results=True)).namelist()
+    assert 'results/downstream_flow_volume.csv.gz' in names and 'results/units.json' in names
+    assert not any(n.startswith('results/') for n in
+                   zipfile.ZipFile(write_bundle(stub, tmp_path/'b.zip', 'M')).namelist())
+
+
+def test_results_hold_links_only(stub, tmp_path):     # stub also returns a node series
+    with zipfile.ZipFile(write_bundle(stub, tmp_path/'a.zip', 'M', with_results=True)) as z:
+        df = pd.read_csv(io.BytesIO(z.read('results/downstream_flow_volume.csv.gz')), compression='gzip', index_col=0)
+        assert json.loads(z.read('results/units.json')) == {'downstream_flow_volume': 'm3/day'}
+    assert list(df.columns) == stub.link_names
+    assert df['link 1'].to_dict() == {'2007-01-01': 10.0, '2007-01-02': 20.0, '2007-01-03': 30.0}
+
+
+def test_link_missing_from_results_or_sharing_a_node_name_fails(stub, tmp_path):
+    def check(match):
+        with pytest.raises(BundleError, match=match):
+            write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+        assert not list(tmp_path.iterdir())
+    stub.network_json['features'].append(
+        {'id': '/network/link/1', 'type': 'Feature', 'geometry': None,
+         'properties': {'name': 'link 2', 'feature_type': 'link'}})
+    check('link 2')
+    stub.network_json['features'].pop()
+    stub.add_node('link #1', '/resources/ConfluenceNodeModel')      # one name, as Veneer writes it
+    stub.results[1] = ('link #1',) + stub.results[1][1:]
+    check('same name as link 1')
+
+
+@pytest.mark.parametrize('results', [None, [('link 1', 'Other', [1.0, 2.0, 3.0])]])
+def test_a_run_that_reports_success_without_results_fails(stub, tmp_path, results):
+    stub.results = results
+    with pytest.raises(BundleError, match='result'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('change', [
+    {'run_status': 'RunFailed'}, {'end_date': '2007-01-04'}, {'result_units': 'ML'},
+    {'results': [('link 1', 'Downstream Flow Volume', [1.0, float('nan'), 1.0])]}])
+def test_incomplete_or_unexpected_results_fail(stub, tmp_path, change):
+    for name, value in change.items():
+        setattr(stub, name, value)
+    with pytest.raises(BundleError):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    assert not list(tmp_path.iterdir())
+
+
+def test_results_need_a_daily_model(stub, tmp_path):
+    stub.timestep_seconds = 3600.0
+    with pytest.raises(BundleError, match='daily'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+
+
+def test_a_failed_run_fails(stub, tmp_path):
+    stub.fail('run_model')
+    with pytest.raises(BundleError, match='Source said no'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+
+
+def test_saved_recorder_sets_are_cleared_before_the_run(stub, tmp_path):
+    write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    record = ('record', [{'RecordingElement': 'Downstream Flow Volume'}], [{}])
+    assert set(map(str, stub.events[:-1])) == {
+        'clear recorder sets', 'stop saving results', 'drop runs', str(record)}
+    assert stub.events[-1] == 'run'
+    assert stub.events.index('clear recorder sets') < stub.events.index(record)
+
+
+def test_results_that_would_still_be_saved_by_source_stop_the_run(stub, tmp_path):
+    stub.still_saving = ['RunLogConfiguration']
+    with pytest.raises(BundleError, match='RunLogConfiguration'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    assert 'run' not in stub.events
+
+
+def test_an_open_project_is_not_run_without_results(stub, tmp_path):
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert stub.events == []
+
+
+# --- Private text
+
+
+@pytest.mark.parametrize('text', ['x/STUB_USER/y', 'C:\\models\\x.csv', '\\\\server\\share'])
+def test_private_text_anywhere_stops_the_export(stub, tmp_path, text):
+    stub.set_param('A', 'note', text)
+    with pytest.raises(BundleError, match='rr-M'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('text', [
+    'c:/models/x.csv', 'file://server/share', '//server/share', 'stub_user\\x', '/home/STUB_USER',
+    'see /home/STUB_USER for more', 'C%2Fdata%2FSTUB_USER%2Frain', 'D/Flow Models/Trial 2/rain',
+    # A drive without its :, which Veneer leaves out of names
+    'D\\data\\rain.csv', 'E/data/rain.csv', '/dataSources/E/data/north/rain.txt/Dry/rain',
+    # Paths made into names: Source replaces \ and . with _, and Veneer leaves out :
+    'C_Users_STUB_USER_rain_csv', 'c_users_stub_user', 'C-Users-STUB-USER-rain', 'C__Users__STUB_USER__rain',
+    'E_work_STUB_USER_rain_csv', 'home_STUB_USER_rain',
+    'D_Flow Models_Trial 2_rain_csv', 'D_Flow_Models_Trial_2', 'C:_Program Files_Source_Veneer_exe'])
+def test_private_text_in_other_forms_stops_the_export(stub, tmp_path, text):
+    stub.set_param('A', 'note', text)
+    with pytest.raises(BundleError) as e:
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert 'rr-M.csv.gz' in str(e.value) and unquote(text) in str(e.value) and 'ename the data source' in str(e.value)
+
+
+def test_a_data_source_named_after_its_file_stops_the_export(stub, tmp_path):
+    name = 'C_Users_STUB_USER_rain_csv'
+    stub.series = {name: {'rain': [1.0, 2.0, 3.0]}}
+    for row in stub.runoff:
+        row.series = {'pet': [(name, 'rain')]}
+    with pytest.raises(BundleError, match=name):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+def test_private_text_in_json_stops_the_export(stub, tmp_path):
+    stub.user = 'Zo\u00eb'                       # escaped in the file
+    stub.add_node('Zo\u00eb\\rain', '/resources/ConfluenceNodeModel')
+    with pytest.raises(BundleError, match='network.json'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+def test_private_text_in_the_model_name_stops_the_export(stub, tmp_path):
+    with pytest.raises(BundleError, match='manifest.json'):
+        write_bundle(stub, tmp_path/'m.zip', 'C:\\models\\Mini')
+
+
+@pytest.mark.parametrize('user, text', [
+    ('sam', 'Sam Creek'), ('sam', 'Sam_Creek_rain'), ('sam', 'D_sample_rain_csv'), ('sam', 'C_Users_samantha_x'),
+    ('al', 'InitialStoredMass/total'), ('ed', 'A - Ed Creek'), ('mo', 'Upper/Mo Creek'), ('', 'a/b'), (None, 'a_b'),
+    ('sam', 'mm/day'), ('sam', 'C/N ratio'), ('sam', 'm/s/km 2.5'), ('sam', 'a.b/c.d/Default'), ('sam', 'http://example.org/x'), ('sam', 'Trial 2'), ('sam', 'Flow Models')])
+def test_ordinary_names_are_fine(stub, tmp_path, user, text):
+    stub.user = user; stub.set_param('A', 'note', text)
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+def test_login_that_matches_a_place_name_is_fine(stub, tmp_path):
+    stub.user = 'sam'; stub.set_param('A', 'note', 'Sam Creek')
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+@pytest.mark.parametrize('project', [None, '', 'Mini.rsproj', 'C:\\Mini.rsproj'])
+def test_a_project_without_a_folder_of_its_own(stub, tmp_path, project):
+    stub.project = project; stub.set_param('A', 'note', 'C, c/d and C_d')
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+# --- The command
+
+
+@pytest.fixture
+def started(stub, tmp_path, monkeypatch):
+    """Stands in for a started Source. Returns what was started and stopped."""
+    calls = []
+    (tmp_path/'Mini.rsproj').write_text('')
+    (tmp_path/'veneer.exe').write_text('')
+
+    def start(project, **kwargs):
+        calls.append(('start', str(project), kwargs))
+        return ['process'], [9999]
+    monkeypatch.setattr(veneer.manage, 'start', start)
+    monkeypatch.setattr(veneer.manage, 'kill_all_now', lambda processes: calls.append(('stop', processes)))
+    monkeypatch.setattr(veneer, 'Veneer', lambda port: calls.append(('connect', port)) or stub)
+    return calls
+
+
+def _project_args(folder, *more):
+    return ['--project', str(folder/'Mini.rsproj'), '--veneer-exe', str(folder/'veneer.exe'),
+            '--out', str(folder/'m.zip')] + list(more)
+
+
+def test_command_opens_the_project_and_stops_what_it_started(started, tmp_path, capsys):
+    assert main(_project_args(tmp_path, '--with-results')) == 0
+    assert [c[0] for c in started] == ['start', 'connect', 'stop']
+    options = started[0][2]
+    assert options['script'] is True and options['startup_timeout'] == 3600
+    assert options['return_log_paths'] is False and not options.get('remote')
+    assert started[1] == ('connect', 9999) and started[2] == ('stop', ['process'])
+    with zipfile.ZipFile(tmp_path/'m.zip') as z:
+        assert json.loads(z.read('manifest.json'))['model_name'] == 'Mini'
+        assert 'results/units.json' in z.namelist()
+
+
+def test_command_stops_what_it_started_after_a_failure(stub, started, tmp_path, capsys):
+    stub.fail('tabulate_inputs')
+    assert main(_project_args(tmp_path)) == 1
+    assert started[-1] == ('stop', ['process'])
+    assert 'Source said no' in capsys.readouterr().err and not (tmp_path/'m.zip').exists()
+
+
+def test_command_uses_an_open_project_without_stopping_it(started, tmp_path):
+    assert main(['--port', '9950', '--out', str(tmp_path/'m.zip'), '--model-name', 'Trial']) == 0
+    assert started == [('connect', 9950)]
+    with zipfile.ZipFile(tmp_path/'m.zip') as z:
+        assert json.loads(z.read('manifest.json'))['model_name'] == 'Trial'
+
+
+def test_an_open_project_that_was_never_saved_needs_a_name(stub, started, tmp_path, capsys):
+    stub.project = None
+    assert main(['--port', '9950', '--out', str(tmp_path/'m.zip')]) == 1
+    assert '--model-name' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('failure', [
+    RuntimeError('Timed out\n  after a while'), OSError('no such program'), KeyError('port')])
+def test_any_failure_is_one_line(started, tmp_path, capsys, monkeypatch, failure):
+    def start(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(veneer.manage, 'start', start)
+    assert main(_project_args(tmp_path)) == 1
+    err = capsys.readouterr().err
+    assert err.count('\n') == 1 and err.strip()
+
+
+@pytest.mark.parametrize('missing', ['Mini.rsproj', 'veneer.exe'])
+def test_missing_files_are_reported_before_starting(started, tmp_path, capsys, missing):
+    (tmp_path/missing).unlink()
+    assert main(_project_args(tmp_path)) == 1
+    assert missing in capsys.readouterr().err and started == []
+
+
+def test_a_destination_that_does_not_exist_is_reported_before_starting(started, tmp_path, capsys):
+    args = _project_args(tmp_path); args[-1] = str(tmp_path/'nowhere'/'m.zip')
+    assert main(args) == 1
+    assert 'nowhere' in capsys.readouterr().err and started == []
+
+
+def test_results_need_project(tmp_path):
+    with pytest.raises(SystemExit) as e: main(['--port', '1', '--with-results', '--out', str(tmp_path/'m.zip')])
+    assert e.value.code == 2
+
+
+@pytest.mark.parametrize('args', [
+    [], ['--port', '1'], ['--out', 'm.zip'], ['--project', 'a', '--out', 'm.zip'],
+    ['--port', '1', '--project', 'a', '--veneer-exe', 'b', '--out', 'm.zip'],
+    ['--port', '1', '--veneer-exe', 'b', '--out', 'm.zip']])
+def test_bad_arguments(args):
+    with pytest.raises(SystemExit) as e:
+        main(args)
+    assert e.value.code == 2
+
+
+def test_command_reports_failure(tmp_path, capsys):
+    assert main(['--port', '1', '--out', str(tmp_path/'m.zip')]) == 1
+    assert 'Could not connect' in capsys.readouterr().err

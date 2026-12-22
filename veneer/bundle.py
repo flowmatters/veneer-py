@@ -7,34 +7,63 @@ time series and functions behind each model input and parameter, the series them
 the period, time step and input set the project is set to run with.
 
 An export is complete or it fails: anything Source doesn't answer in full raises BundleError.
+
+write_bundle writes the export of an open project as one zip file. As a command:
+
+    python -m veneer.bundle --project Model.rsproj --veneer-exe FlowMatters.Source.VeneerCmd.exe --out Model.zip
 '''
+import argparse
 import copy
+import gzip
+import hashlib
+import json
 import logging
+import ntpath
+import os
+import re
+import sys
+import tempfile
+import zipfile
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote
 
 import pandas as pd
+import requests
 
+import veneer
+import veneer.manage as manage
 from veneer.extract_config import SourceExtractor
 from veneer.general import _veneer_url_safe_id_string, parse_veneer_date
 from veneer.utils import _unicode_literal
 
 logger = logging.getLogger(__name__)
 
+BUNDLE_SCHEMA_VERSION = '2.0.0'
+
+MANIFEST = 'manifest.json'
+
 DATA_SOURCE_PREFIX = '/dataSources/'
 
-# Lists every use of a time series or function in the scenario, as
-# ['time series' or 'function', kind of owner, its position among the functional units or links,
-# element, property, data source/series or function, whether the series is the one Source uses].
+SINGLE_RUN = 'RiverSystem.MultiRunning.SingleConfiguration'
+
+FLOW_LABEL = 'downstream_flow_volume'
+
+# Port asked for when opening a project. Veneer takes the next free one if it is in use.
+DEFAULT_PORT = 9876
+
+# Defines find_owner(object): [kind, position among the functional units or links, name].
 #
-# The uses come from Source's data and function managers, which hold them for every kind of
-# object. The kind is runoff, routing or link for the objects the exported tables cover, gauge
-# for a gauge's model (positioned among the nodes), and other for everything else, whose
-# elements are looked up only to name them.
-#
-# Veneer's own lookup reports only the first series attached to a property, and names it as
-# the data source does. An input set can hold a different column under that name, in which
-# case Veneer would return that column's values, not the ones Source runs with.
-USES_SCRIPT = '''
+# The kind is runoff, routing or link for the objects the exported tables cover, and gauge for
+# a gauge's model (positioned among the nodes). It is gone for a model that no functional unit,
+# link or node has any more: replacing a model can leave its time series and functions recorded
+# in Source. It is other for everything else, whose elements are looked up only to name them.
+OWNERS_SCRIPT = '''
+import RiverSystem.AbstractFlowRouting as AbstractFlowRouting
+import RiverSystem.NodeModel as NodeModel
 import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
+import TIME.Models.RainfallRunoffModel as RainfallRunoffModel
 owners = {}
 
 def other(target, name):
@@ -46,7 +75,7 @@ def each(target, name):
 
 network = scenario.Network
 for element in network.ConstituentsManagement.Elements:
-    name = 'constituents of %%s' %% element.DisplayName
+    name = 'constituents of %s' % element.DisplayName
     data = getattr(element, 'Data', None)
     for model in each(data, 'ProcessingModels'):
         other(model.Model, name + ' / ' + model.Constituent.Name)
@@ -79,17 +108,43 @@ for position, link in enumerate(network.Links):
     if link.FlowRouting is not None:
         owners[link.FlowRouting] = ['routing', position, link.DisplayName]
 
-def describe(what, usage, name, same):
-    ri = usage.ReflectedItem
-    target = None if ri is None else ri.TargetObject
-    prop = 'an unknown property' if ri is None or ri.Member is None else ri.Member.Name
+def find_owner(usage):
+    target = None if usage.ReflectedItem is None else usage.ReflectedItem.TargetObject
     if target is None:
-        owner = ['other', -1, usage.Name or 'an unknown object']
-    elif target in owners:
-        owner = owners[target]
-    else:
-        owner = ['other', -1, usage.Name or 'an object of type ' + target.GetType().FullName]
-    return [what] + owner + [prop, name, same]
+        return ['other', -1, usage.Name or 'an unknown object']
+    if target in owners:
+        return owners[target]
+    gone = isinstance(target, (RainfallRunoffModel, AbstractFlowRouting, NodeModel))
+    return ['gone' if gone else 'other', -1, usage.Name or 'an object of type ' + target.GetType().FullName]
+
+def property_of(usage):
+    ri = usage.ReflectedItem
+    return 'an unknown property' if ri is None or ri.Member is None else ri.Member.Name
+
+def path_of(group):
+    # Not FullName, which separates folders by the . that names can hold too
+    names = [group.Name]
+    folder = group.Parent
+    while folder is not None:
+        names.insert(0, folder.Name)
+        folder = folder.Parent
+    return '/'.join(names)
+'''
+
+# Lists every use of a time series or function in the scenario, as
+# ['time series' or 'function', kind of owner, its position, element, property,
+# data source/series or function, whether the series is the one Source uses,
+# identifier of the series or function].
+#
+# The uses come from Source's data and function managers, which hold them for every kind of
+# object.
+#
+# Veneer's own lookup reports only the first series attached to a property, and names it as
+# the data source does. An input set can hold a different column under that name, in which
+# case Veneer would return that column's values, not the ones Source runs with.
+USES_SCRIPT = '''
+def describe(what, usage, name, same, identifier):
+    return [what] + find_owner(usage) + [property_of(usage), name, same, identifier]
 
 def safe(name):
     return name.replace('#', '').replace('/', '%%2F').replace(':', '')
@@ -99,19 +154,52 @@ def name_of(item):
 
 input_set = [s for s in network.InputSets if s.Name == %s][0]
 result = []
-for group in network.DataManager.DataGroups:
+for g, group in enumerate(network.DataManager.DataGroups):
     items = [i for i in group.InputSetItems if input_set in list(i.InputSets)]
-    for detail in group.DataDetails:
-        named = [d for i in items for d in i.DataSource.Data if safe(name_of(d)) == safe(detail.Name)]
+    for d, detail in enumerate(group.DataDetails):
+        named = [x for i in items for x in i.DataSource.Data if safe(name_of(x)) == safe(detail.Name)]
         for usage in detail.Usages:
             same = True
             if named and usage.ReflectedItem is not None:
                 used = network.DataManager.GetUsedTimeSeries(input_set, usage.ReflectedItem)
                 same = named[0].Data.TimeSeries is used
-            result.append(describe('time series', usage, group.Name + '/' + detail.Name, same))
-for function in network.FunctionManager.Functions:
+            result.append(describe('time series', usage, path_of(group) + '/' + detail.Name, same,
+                                   '%%d/%%d' %% (g, d)))
+for f, function in enumerate(network.FunctionManager.Functions):
     for usage in function.Usages:
-        result.append(describe('function', usage, function.FullName, True))
+        result.append(describe('function', usage, function.FullName, True, str(f)))
+'''
+
+# Removes the uses of objects that are gone, and lists them
+CLEAR_LEFTOVERS_SCRIPT = '''
+result = []
+for group in network.DataManager.DataGroups:
+    for detail in group.DataDetails:
+        for usage in list(detail.Usages):
+            owner = find_owner(usage)
+            if owner[0] == 'gone':
+                result.append(property_of(usage) + ' of ' + owner[2] + ': ' + path_of(group) + '/' + detail.Name)
+                network.DataManager.RemoveUsage(usage.ReflectedItem)
+for function in network.FunctionManager.Functions:
+    for usage in list(function.Usages):
+        owner = find_owner(usage)
+        if owner[0] == 'gone':
+            result.append(property_of(usage) + ' of ' + owner[2] + ': ' + function.FullName)
+            network.FunctionManager.RemoveUsage(usage.ReflectedItem)
+'''
+
+# Stops Source saving the results or log of a run to files, usually beside the project, and
+# lists anything still set to do so
+STOP_SAVING_SCRIPT = '''
+import RiverSystem.ScenarioConfiguration.RunResultsExportConfiguration as RunResultsExportConfiguration
+import RiverSystem.ScenarioConfiguration.RunLogConfiguration as RunLogConfiguration
+result = []
+for name, config in (('RunResultsExportConfiguration', scenario.GetScenarioConfiguration[RunResultsExportConfiguration]()),
+                     ('RunLogConfiguration', scenario.GetScenarioConfiguration[RunLogConfiguration]())):
+    if config is not None:
+        config.AutoExport = False
+        if config.AutoExport:
+            result.append(name)
 '''
 
 # Lists each gauge as [its position among the nodes, name, UnaccountedDifferenceMode as text].
@@ -213,16 +301,24 @@ class BundleExtractor(SourceExtractor):
             return _query(expression, self.v.model.get, expression)
 
         config = 'scenario.CurrentConfiguration.'
+        self.analysis_type = get(config + 'GetType().FullName')
+        if self.analysis_type != SINGLE_RUN:
+            self.analysis_name = get(config + 'Name')
+            logger.warning('The project is set to run as %s, not as a single run. The export describes the model, '
+                           'with the period set for that analysis, but not how that analysis runs it.',
+                           self.analysis_name)
         seconds = float(get(config + 'TimeStep.GetTimeSpan().TotalSeconds'))
-        self.write_json('run_config', {
+        self.run_config = {
             'scenario': get('scenario.Name'),
+            'analysis_type': self.analysis_type,
             'input_set': self.input_set,
             # Formatted by Source: str() of a date depends on the computer's locale
             'start_date': get(config + 'StartDate.ToString("yyyy-MM-dd")'),
             'end_date': get(config + 'EndDate.ToString("yyyy-MM-dd")'),
             'time_step': get(config + 'TimeStep.Name'),
             'timestep_seconds': int(seconds) if seconds.is_integer() else seconds,
-        })
+        }
+        self.write_json('run_config', self.run_config)
 
     def _check_gauges(self):
         '''
@@ -253,14 +349,19 @@ class BundleExtractor(SourceExtractor):
         exported: kind of owner -> what _extract_models_and_parameters returned for its models.
         '''
         model = self.v.model
-        script = model._init_script() + USES_SCRIPT % _unicode_literal(self.input_set)
+        script = model._init_script() + OWNERS_SCRIPT + USES_SCRIPT % _unicode_literal(self.input_set)
         response = _query('uses of time series and functions', model._safe_run, script)['Response']
 
         passive_gauges, problems = self._check_gauges()
         covered = {}
-        for what, kind, position, element, prop, name, is_used in model.simplify_response(response):
+        gone = {}
+        for what, kind, position, element, prop, name, is_used, identifier in model.simplify_response(response):
             if kind in exported:
-                covered.setdefault((what, kind, position, element, prop), []).append((name, is_used))
+                # Source can record one series twice on a property
+                uses = covered.setdefault((what, kind, position, element, prop), {})
+                uses[identifier] = (name, is_used and uses.get(identifier, (name, True))[1])
+            elif kind == 'gone':
+                gone.setdefault((what, name), []).append('%s of %s' % (prop, element))
             elif (what, kind, prop) == ('time series', 'gauge', 'GaugingFlow') and position in passive_gauges:
                 logger.warning('%s has observed flow (time series %s). It doesn\'t affect the simulation, '
                                'and the observations are not exported.', element, name)
@@ -268,7 +369,17 @@ class BundleExtractor(SourceExtractor):
                 problems.append('%s of %s: %s %s is on something the export doesn\'t cover' % (
                     prop, element, what, name))
 
+        for (what, name), uses in gone.items():
+            problems.append('%d use%s of %s %s (%s%s)' % (
+                len(uses), '' if len(uses) == 1 else 's', what, name, ', '.join(uses[:3]),
+                ', ...' if len(uses) > 3 else ''))
+        if gone:
+            problems[-1] += (' are left over from models that are no longer in the model, which can happen when a model '
+                             'is replaced. To clear them, call veneer.bundle.clear_leftover_uses(v) with the project '
+                             'open, save the project and export again')
+
         for (what, kind, position, element, prop), uses in covered.items():
+            uses = list(uses.values())
             names = ', '.join(name for name, _ in uses)
             # The link's own properties are reached through its routing model
             column = 'link.' + prop if kind == 'link' else prop
@@ -452,3 +563,323 @@ class BundleExtractor(SourceExtractor):
             raise BundleError('%s: data source %s has %d series of that name in input set %s, not one' % (
                 path, group, len(matches), self.input_set))
         return matches[0]
+
+    def extract_flow_results(self):
+        '''
+        Run the model as the project is set to, and write the daily flow of each link.
+
+        Call after extract_source_config, as a run changes the scalar inputs. Clears the runs held by
+        Source, and changes what it records and saves.
+        '''
+        if self.analysis_type != SINGLE_RUN:
+            raise BundleError('Results can only be exported for a single run, but the project is set to run as %s' %
+                              self.analysis_name)
+        if self.run_config['timestep_seconds'] != 86400:
+            raise BundleError('Results can only be exported for a daily model, but the time step is %s' %
+                              self.run_config['time_step'])
+        links = self._result_links()
+        recorder = next(r for group in self._get_recorder_batches() for r in group if r['label'] == FLOW_LABEL)
+
+        model = self.v.model
+        # A saved recorder set would replace the recorder set here
+        _query('clear_recorder_sets', model.simulation.clear_recorder_sets)
+        saving = model.simplify_response(_query(
+            'Switching off saving of results', model._safe_run, model._init_script() + STOP_SAVING_SCRIPT)['Response'])
+        if saving:
+            raise BundleError('Source would still save files after the run (%s)' % ', '.join(saving))
+        _query('drop_all_runs', self.v.drop_all_runs)
+        _query('configure_recording', self.v.configure_recording, enable=[recorder['recorder']], disable=[{}])
+
+        self.progress('Running the model')
+        _query('Running the model', self.v.run_model)
+        run = _query('retrieve_run', self.v.retrieve_run)
+        if not run or run.get('Status', 'RunSuccess') != 'RunSuccess':
+            raise BundleError('The run gave no results' if not run else 'The run ended as %s' % run['Status'])
+        flows = self._link_flows(run, recorder['retriever'], links)
+
+        self.current_dest = os.path.join(self.dest, 'results')
+        self.write_csv(FLOW_LABEL, flows)
+        self.write_json('units', {FLOW_LABEL: 'm3/day'})
+
+    def _result_links(self):
+        '''The names of the links, each of which must identify one link in Veneer's results.'''
+        with open(os.path.join(self.dest, 'network.json')) as fp:
+            features = [f['properties'] for f in json.load(fp)['features']]
+        names = [f['name'] for f in features if f.get('feature_type') in ('link', 'node')]
+        links = [f['name'] for f in features if f.get('feature_type') == 'link']
+        as_written = Counter(_veneer_url_safe_id_string(n) for n in names)
+        repeated = [n for n in links if as_written[_veneer_url_safe_id_string(n)] > 1]
+        if repeated:
+            raise BundleError('Results can\'t be told apart: another link or node has the same name as %s' %
+                              ', '.join(_without_repeats(repeated)))
+        if not links:
+            raise BundleError('The project has no links to export results for')
+        return links
+
+    def _link_flows(self, run, criteria, links):
+        wanted = set(links)
+        found = [r for r in run['Results']
+                 if r['NetworkElement'] in wanted and all(r[k] == value for k, value in criteria.items())]
+        count = Counter(r['NetworkElement'] for r in found)
+        wrong = [n for n in links if count[n] != 1]
+        if wrong:
+            raise BundleError('The run gave no single flow result for %s' % ', '.join(wrong))
+
+        flows = _query('Getting results', self.v.retrieve_multiple_time_series, run_data=dict(run, Results=found),
+                       criteria=criteria, name_fn=veneer.name_for_location)
+        # Daily volumes, so per day
+        units = set(flows.attrs['units'].values())
+        if not units <= {'m\u00b3', 'm3', 'm^3'}:
+            raise BundleError('The flow results are in %s, not m3' % ', '.join(map(str, units)))
+        period = [self.run_config[k] for k in ('start_date', 'end_date')]
+        if (not len(flows) or [d.strftime('%Y-%m-%d') for d in flows.index[[0, -1]]] != period
+                or flows.isna().values.any()):
+            raise BundleError('The results don\'t have a flow for every day from %s to %s' % tuple(period))
+        flows = flows[links]
+        flows.index.name = 'Date'
+        return flows
+
+
+def clear_leftover_uses(v):
+    '''
+    Remove the time series and functions that Source still records for models no longer in the
+    scenario, which it can keep when a runoff, routing or node model is replaced. They don't affect
+    a run, but stop an export.
+
+    Changes the open project only: save it to keep the change. Returns what was removed.
+    '''
+    model = v.model
+    script = model._init_script() + OWNERS_SCRIPT + CLEAR_LEFTOVERS_SCRIPT
+    return model.simplify_response(_query('Clearing leftover uses', model._safe_run, script)['Response'])
+
+
+# --- Private text
+#
+# Names in a project often come from files, so a path on someone's computer can appear in any
+# exported file. Source and Veneer also turn paths into names (C:\Users\me\rain.csv becomes
+# C_Users_me_rain_csv), so paths are looked for in that form too.
+
+_SEPARATORS = r'[_\-.:\\/]+'
+_START = r'(?<![^\W_])'             # not within a word
+_END = r'(?![^\W_])'
+
+
+def _words(text):
+    '''A pattern for text with any punctuation or spaces between its words.'''
+    return r'(?:[^\w\n,"]|_)*'.join(re.escape(w) for w in re.findall(r'[^\W_]+', text))
+
+
+def _path_patterns(path):
+    '''Patterns for a path, as written and made into a name.'''
+    parts = [p for p in map(_words, re.split(r'[\\/]+', path)) if p]
+    has_drive = bool(re.match(r'[A-Za-z]:', path))
+    if len(parts) < 2:
+        return []                     # only a drive, or one folder: too common to be a sign of a path
+    name = _SEPARATORS.join(parts)
+    if has_drive and len(parts) > 3:
+        name = '(?:%s%s)?%s' % (parts[0], _SEPARATORS, _SEPARATORS.join(parts[1:]))
+    return [_START + name + _END]
+
+
+def _private_patterns(status):
+    '''Patterns for text that says where, or by whom, the project was exported.'''
+    patterns = [
+        r'[A-Za-z]:\\', _START + r'[A-Za-z]:/(?!/)',                 # drives
+        # Without the :, which Veneer leaves out of names
+        _START + r'[A-Za-z]\\\w', _START + r'[A-Za-z]/(?:[^\n,"/]+/)+[^\n,"/]+\.[A-Za-z]\w{1,4}' + _END,
+        r'\\\\[^\\\s]', r'file://', r'(?<![:\w/])//[\w.\-]+/\w',     # network paths
+    ]
+    patterns += _path_patterns(status.get('HostExe') or '')
+    patterns += _path_patterns(ntpath.dirname(status.get('ProjectFullFilename') or ''))
+
+    user = _words(status.get('User') or '')
+    if user:
+        # A login can also be a word or a place name, so it must look like part of a path.
+        # What follows or precedes it within one: a space does, so Sam/x is found but not Sam Creek/x
+        inside = r'''[^\\/\n\t,;"'()=\[\]]'''
+        patterns += [
+            r'(?<=[\\/])%s(?!%s)' % (user, inside),
+            r'(?<!%s)%s(?=[\\/])' % (inside, user),
+            # In a folder of users
+            r'%s(?:users|home|documents[ _]and[ _]settings|profiles)%s%s%s' % (
+                _START, _SEPARATORS, user, _END),
+            # After a drive, with more of the path after it
+            r'%s[A-Za-z]%s(?:[^\n,"]*[_\-.:\\/])?%s(?=[_\-.:\\/])' % (_START, _SEPARATORS, user),
+        ]
+    return [re.compile(p, re.IGNORECASE) for p in patterns]
+
+
+def _strings(value):
+    '''Every string in a parsed json value.'''
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            for s in _strings(v):
+                yield s
+    elif isinstance(value, list):
+        for v in value:
+            for s in _strings(v):
+                yield s
+
+
+def _check_private_text(name, content, patterns):
+    '''Raise BundleError if an exported file holds a path or a user name.'''
+    if name.endswith('.gz'):
+        content = gzip.decompress(content)
+    text = content.decode('utf-8')
+    if name.endswith('.json'):
+        text = '\n'.join(_strings(json.loads(text)))        # without json's escapes
+    texts = [text, unquote(text)] if '%' in text else [text]
+    for text in texts:
+        for pattern in patterns:
+            match = pattern.search(text)
+            if match:
+                # The whole name or value it is in
+                start = max(text.rfind(c, 0, match.start()) for c in '\n,"') + 1
+                ends = [e for e in (text.find(c, match.end()) for c in '\n,"') if e >= 0]
+                found = text[start:min(ends + [len(text)])].strip()
+                fix = 'Give the model another name' if name == MANIFEST else \
+                    'Rename the data source (or other item) of that name in Source'
+                raise BundleError('%s would include private text, a file path or user name: %s. %s, then export again' % (
+                    name, found[:300], fix))
+
+
+# --- The bundle
+
+
+def _sha256(contents):
+    digest = hashlib.sha256()
+    for name in sorted(contents):
+        digest.update(name.encode('utf-8') + b'\0')
+    for name in sorted(contents):
+        digest.update(contents[name].read_bytes())
+    return digest.hexdigest()
+
+
+def write_bundle(v, out_path, model_name, with_results=False):
+    '''
+    Export the project open in Source, through the Veneer client v, to a zip file.
+
+    Source's assurance rules are switched off in the open project. with_results adds the daily flow
+    of each link. That runs the model, clears the runs held by Source and changes what it
+    records and saves, so use it on a project opened for the purpose.
+
+    Raises BundleError, leaving any existing file at out_path as it was, if the project can't be
+    exported completely or the export would include file paths or a user name.
+    '''
+    out = Path(out_path)
+    part = Path(str(out) + '.part')
+    status = _query('status', v.status)
+    if not isinstance(status, dict) or not status.get('SourceVersion'):
+        raise BundleError('Veneer didn\'t report the version of Source')
+
+    with tempfile.TemporaryDirectory(prefix='veneer-bundle-') as temporary:
+        folder = os.path.join(temporary, 'bundle')
+        extractor = BundleExtractor(v, folder)
+        extractor.extract_source_config()
+        if with_results:
+            extractor.extract_flow_results()
+
+        contents = {p.relative_to(folder).as_posix(): p for p in Path(folder).rglob('*') if p.is_file()}
+        manifest = json.dumps({
+            'schema_version': BUNDLE_SCHEMA_VERSION,
+            'model_name': model_name,
+            'source_version': str(status['SourceVersion']),
+            'veneer_version': str(status.get('Version', 'unknown')),
+            'extractor_version': 'veneer-py ' + veneer.__version__,
+            'exported_at': datetime.now(timezone.utc).isoformat(),
+            'sha256': _sha256(contents),
+            'files': sorted(contents),
+        }, indent=2)
+
+        patterns = _private_patterns(status)
+        _check_private_text(MANIFEST, manifest.encode('utf-8'), patterns)
+        for name in sorted(contents):
+            _check_private_text(name, contents[name].read_bytes(), patterns)
+
+        try:
+            with zipfile.ZipFile(str(part), 'w', zipfile.ZIP_DEFLATED) as z:
+                z.writestr(MANIFEST, manifest)
+                for name in sorted(contents):
+                    z.write(str(contents[name]), name)
+            os.replace(str(part), str(out))
+        except OSError as e:
+            raise BundleError('Could not write %s: %s' % (out, e)) from e
+        finally:
+            if part.exists():
+                part.unlink()
+    return out
+
+
+def _arg_parser():
+    parser = argparse.ArgumentParser(
+        prog='python -m veneer.bundle', description='Export a Source project as a zip file for import into Ockwa.')
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--port', type=int, help='Port of a running Veneer, with the project open and scripts allowed')
+    source.add_argument('--project', help='Source project file to open')
+    parser.add_argument('--veneer-exe', help='Veneer command line program to open --project with')
+    parser.add_argument('--out', required=True, help='Zip file to write')
+    parser.add_argument('--model-name', help='Name for the model (default: the project file\'s name)')
+    parser.add_argument('--with-results', action='store_true',
+                        help='Also run the model and include the daily flow of each link (with --project only)')
+    return parser
+
+
+def _export(port, args):
+    v = veneer.Veneer(port=port)
+    try:
+        status = v.status()
+    except requests.exceptions.ConnectionError as e:
+        raise BundleError('Could not connect to Veneer on port %d. Is it running?' % port) from e
+    name = args.model_name or ntpath.splitext(ntpath.basename(
+        status.get('ProjectFullFilename') or status.get('ProjectFile') or ''))[0]
+    if not name:
+        raise BundleError('The project has no file name to name the model by. Use --model-name')
+    return write_bundle(v, args.out, name, with_results=args.with_results)
+
+
+def _run(args):
+    folder = Path(args.out).absolute().parent
+    if not folder.is_dir():
+        raise BundleError('The folder %s doesn\'t exist' % folder)
+    if args.port is not None:
+        return _export(args.port, args)
+
+    for path in (args.project, args.veneer_exe):
+        if not os.path.isfile(path):
+            raise BundleError('There is no file %s' % path)
+    processes, ports = manage.start(
+        os.path.abspath(args.project), n_instances=1, ports=DEFAULT_PORT, veneer_exe=args.veneer_exe,
+        quiet=True, script=True, startup_timeout=3600, return_log_paths=False)[:2]
+    try:
+        return _export(ports[0], args)
+    finally:
+        manage.kill_all_now(processes)
+
+
+def main(argv=None):
+    '''Run the command. Returns 0, or 1 after printing what went wrong.'''
+    parser = _arg_parser()
+    args = parser.parse_args(argv)
+    if args.project is None:
+        if args.with_results:
+            parser.error('--with-results needs --project: it would change the settings and clear the runs of an open project')
+        if args.veneer_exe:
+            parser.error('--veneer-exe is only used with --project')
+    elif not args.veneer_exe:
+        parser.error('--project needs --veneer-exe')
+
+    logging.basicConfig(format='%(levelname)s: %(message)s', level=logging.WARNING)
+    try:
+        print('Wrote %s' % _run(args))
+        return 0
+    except Exception as e:
+        message = str(e) if isinstance(e, BundleError) else '%s: %s' % (type(e).__name__, e)
+        print('Export failed: ' + ' '.join(message.split()), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
