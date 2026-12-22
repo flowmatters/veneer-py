@@ -183,6 +183,8 @@ class StubModel:
                     uses += [use('function', prop, name)
                              for prop, names in row.functions.items() for name in names.split(',')]
             result = _response(uses)
+        elif 'UnaccountedDifferenceMode' in script:
+            result = _response(self.stub.gauges)
         elif 'InputSets' in script:
             result = _response(self.stub.input_sets)
         return {'Exception': None, 'Response': result}
@@ -216,6 +218,7 @@ class StubVeneer:
         self.extra_values = {}
         self.mismatched = set()
         self.other_uses = []
+        self.gauges = []                  # [position, name, mode as text]
         self.failing = set()
         self.tabulating = None
         self.series_requests = []
@@ -423,6 +426,59 @@ def test_a_use_on_any_other_object_stops_the_export(stub, tmp_path, what, name):
     with pytest.raises(BundleError) as e:
         extract(stub, tmp_path)
     assert 'Level of node Weir' in str(e.value) and '%s %s' % (what, name) in str(e.value)
+
+
+def _gauge_use(position, name, prop='GaugingFlow', what='time series', used='flows/obs'):
+    return [what, 'gauge', position, 'node ' + name, prop, used, True]
+
+
+def test_observations_on_a_gauge_are_left_out_with_a_warning(stub, tmp_path, caplog):
+    stub.gauges = [[2, 'Weir', 'False'], [5, 'Bridge', 'False']]
+    stub.other_uses = [_gauge_use(2, 'Weir')]
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    message, = [r.getMessage() for r in caplog.records]
+    assert 'Weir' in message and 'flows/obs' in message and 'not exported' in message
+    assert (tmp_path/'run_config.json').exists()
+
+
+def test_a_gauge_without_observations_needs_no_warning(stub, tmp_path, caplog):
+    stub.gauges = [[2, 'Weir', 'False']]
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    assert not caplog.records
+
+
+@pytest.mark.parametrize('observed', [True, False])
+def test_gauges_that_adjust_flow_stop_the_export(stub, tmp_path, observed):
+    stub.gauges = [[2, 'Weir', 'True'], [5, 'Bridge', 'False'], [7, 'Ford', 'True']]
+    if observed:
+        stub.other_uses = [_gauge_use(2, 'Weir')]
+    with pytest.raises(BundleError, match='adjusts flow to match observations') as e:
+        extract(stub, tmp_path)
+    assert 'Weir' in str(e.value) and 'Ford' in str(e.value) and 'Bridge' not in str(e.value)
+
+
+@pytest.mark.parametrize('mode', ['', 'Sometimes', None])
+def test_a_gauge_whose_mode_is_unknown_stops_the_export(stub, tmp_path, mode):
+    stub.gauges = [[2, 'Weir', mode]]
+    with pytest.raises(BundleError, match='gauge Weir.*UnaccountedDifferenceMode'):
+        extract(stub, tmp_path)
+
+
+@pytest.mark.parametrize('prop, what', [('UnaccountedDifference', 'time series'), ('GaugingFlow', 'function')])
+def test_anything_else_on_a_gauge_stops_the_export(stub, tmp_path, prop, what):
+    stub.gauges = [[2, 'Weir', 'False']]
+    stub.other_uses = [_gauge_use(2, 'Weir', prop, what)]
+    with pytest.raises(BundleError, match=prop + ' of node Weir'):
+        extract(stub, tmp_path)
+
+
+def test_observations_on_a_gauge_that_was_not_checked_stop_the_export(stub, tmp_path):
+    stub.gauges = [[5, 'Weir', 'False']]       # another gauge of the same name
+    stub.other_uses = [_gauge_use(2, 'Weir')]
+    with pytest.raises(BundleError, match='GaugingFlow of node Weir'):
+        extract(stub, tmp_path)
 
 
 def test_every_use_that_cannot_be_exported_is_listed(stub, tmp_path):

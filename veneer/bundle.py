@@ -9,12 +9,15 @@ the period, time step and input set the project is set to run with.
 An export is complete or it fails: anything Source doesn't answer in full raises BundleError.
 '''
 import copy
+import logging
 
 import pandas as pd
 
 from veneer.extract_config import SourceExtractor
 from veneer.general import _veneer_url_safe_id_string, parse_veneer_date
 from veneer.utils import _unicode_literal
+
+logger = logging.getLogger(__name__)
 
 DATA_SOURCE_PREFIX = '/dataSources/'
 
@@ -23,13 +26,15 @@ DATA_SOURCE_PREFIX = '/dataSources/'
 # element, property, data source/series or function, whether the series is the one Source uses].
 #
 # The uses come from Source's data and function managers, which hold them for every kind of
-# object. The kind is runoff, routing or link for the objects the exported tables cover, and
-# other for everything else, whose elements are looked up only to name them.
+# object. The kind is runoff, routing or link for the objects the exported tables cover, gauge
+# for a gauge's model (positioned among the nodes), and other for everything else, whose
+# elements are looked up only to name them.
 #
 # Veneer's own lookup reports only the first series attached to a property, and names it as
 # the data source does. An input set can hold a different column under that name, in which
 # case Veneer would return that column's values, not the ones Source runs with.
 USES_SCRIPT = '''
+import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
 owners = {}
 
 def other(target, name):
@@ -54,9 +59,11 @@ for element in network.ConstituentsManagement.Elements:
                       name + ' / ' + unit.DisplayName + ' / ' + model.Constituent.Name)
 for variable in network.FunctionManager.Variables:
     other(variable, 'variable ' + variable.Name)
-for node in network.Nodes:
+for position, node in enumerate(network.Nodes):
     other(node, 'node ' + node.Name)
     other(node.NodeModel, 'node ' + node.Name)
+    if isinstance(node.NodeModel, GaugeNodeModel):
+        owners[node.NodeModel] = ['gauge', position, 'node ' + node.Name]
 units = 0
 for c in network.Catchments:
     other(c, 'catchment ' + c.DisplayName)
@@ -105,6 +112,21 @@ for group in network.DataManager.DataGroups:
 for function in network.FunctionManager.Functions:
     for usage in function.Usages:
         result.append(describe('function', usage, function.FullName, True))
+'''
+
+# Lists each gauge as [its position among the nodes, name, UnaccountedDifferenceMode as text].
+# With that mode on, a gauge replaces the simulated flow with its GaugingFlow, whether or not
+# a time series supplies it. With it off, GaugingFlow doesn't affect the simulation.
+GAUGES_SCRIPT = '''
+import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
+result = []
+for position, node in enumerate(scenario.Network.Nodes):
+    if isinstance(node.NodeModel, GaugeNodeModel):
+        try:
+            mode = str(node.NodeModel.UnaccountedDifferenceMode)
+        except Exception:
+            mode = ''
+        result.append([position, node.Name, mode])
 '''
 
 
@@ -202,10 +224,31 @@ class BundleExtractor(SourceExtractor):
             'timestep_seconds': int(seconds) if seconds.is_integer() else seconds,
         })
 
+    def _check_gauges(self):
+        '''
+        Returns the positions of the gauges that leave flow alone, and what is wrong with the rest.
+        '''
+        model = self.v.model
+        script = model._init_script() + GAUGES_SCRIPT
+        response = _query('gauges', model._safe_run, script)['Response']
+
+        passive = set()
+        problems = []
+        for position, name, mode in model.simplify_response(response):
+            if mode == 'False':
+                passive.add(position)
+            elif mode == 'True':
+                problems.append('gauge %s adjusts flow to match observations (UnaccountedDifferenceMode is on), '
+                                'which Ockwa can\'t reproduce' % name)
+            else:
+                problems.append('gauge %s may adjust flow to match observations: its UnaccountedDifferenceMode '
+                                'is %r, not on or off' % (name, mode))
+        return passive, problems
+
     def _check_uses(self, exported):
         '''
-        Refuse a project that uses a time series or function anywhere the exported tables don't
-        state it, listing every such use.
+        Refuse a project with gauges that adjust flow, or that uses a time series or function
+        anywhere the exported tables don't state it, listing every such gauge and use.
 
         exported: kind of owner -> what _extract_models_and_parameters returned for its models.
         '''
@@ -213,11 +256,14 @@ class BundleExtractor(SourceExtractor):
         script = model._init_script() + USES_SCRIPT % _unicode_literal(self.input_set)
         response = _query('uses of time series and functions', model._safe_run, script)['Response']
 
-        problems = []
+        passive_gauges, problems = self._check_gauges()
         covered = {}
         for what, kind, position, element, prop, name, is_used in model.simplify_response(response):
             if kind in exported:
                 covered.setdefault((what, kind, position, element, prop), []).append((name, is_used))
+            elif (what, kind, prop) == ('time series', 'gauge', 'GaugingFlow') and position in passive_gauges:
+                logger.warning('%s has observed flow (time series %s). It doesn\'t affect the simulation, '
+                               'and the observations are not exported.', element, name)
             else:
                 problems.append('%s of %s: %s %s is on something the export doesn\'t cover' % (
                     prop, element, what, name))
@@ -239,7 +285,7 @@ class BundleExtractor(SourceExtractor):
             problems.append('%s of %s: %s' % (prop, element, problem))
 
         if problems:
-            raise BundleError('The export can\'t state %d use(s) of time series or functions: %s' % (
+            raise BundleError('The project can\'t be exported completely (%d problem(s)): %s' % (
                 len(problems), '; '.join(problems)))
 
     def _extract_structure(self):
