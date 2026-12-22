@@ -156,7 +156,8 @@ for position, link in enumerate(network.Links):
     for model in each(link, 'PluginDataModels'):
         check(model)
     for model in each(link, 'GroundWaterModels'):
-        check(model)
+        check(model, *['RiverSystem.GWSWLink.LinkGW' + name for name in (
+            'FluxModel', 'HeadsModel', 'NumericalModel', 'SaturatedConnectionModel', 'UnsaturatedConnectionModel')])
     if link.FlowRouting is not None:
         owners[link.FlowRouting] = ['routing', position, link.DisplayName]
 
@@ -319,7 +320,8 @@ result = reload()
 #   snapshot, operations: the run starts from a saved state, or uses operations data
 #   plugin: a plugin acts during a run, on what can't be told
 #   catchment, link, groundwater: a catchment has a model of its own, or a link has one from a
-#     plugin or for groundwater. These act in each time step, and no table states them
+#     plugin or for groundwater. These act in each time step, and no table states them. A run uses
+#     a link's groundwater model only if it is the active one and the routing is storage routing
 #
 # GetInstructions gives the lines a run applies. Lines starting with // are comments. The changes
 # of the parent input set count even if they aren't linked to this set's: Source 6.10 then leaves
@@ -376,11 +378,18 @@ def add_models(kind, element, models):
     for model in models or []:
         result.append([kind, element.DisplayName, model.GetType().FullName])
 
+def is_storage_routing(routing):
+    kind = None if routing is None else routing.GetType()
+    while kind is not None and kind.FullName != 'RiverSystem.Flow.StorageRouting':
+        kind = kind.BaseType
+    return kind is not None
+
 for c in scenario.Network.Catchments:
     add_models('catchment', c, c.CatchmentModels)
 for link in scenario.Network.Links:
     add_models('link', link, link.PluginDataModels)
-    add_models('groundwater', link, link.GroundWaterModels)
+    if link.ActiveGroundwaterModel is not None and is_storage_routing(link.FlowRouting):
+        add_models('groundwater', link, [link.ActiveGroundwaterModel])
 
 # The part of Source itself that acts during a run. Apart from the input sets' changes, seen
 # above, it only records or reports, or takes or uses snapshots
@@ -394,6 +403,25 @@ acts = ['IPlugin' + name + '`1' for name in (
 for m in models:
     if m.GetType().FullName not in known and any(i.Name in acts for i in m.GetType().GetInterfaces()):
         result.append(['plugin', m.GetType().FullName, 0])
+'''
+
+# Says where the runoff from a link's catchment enters it in a run, as [whether at the end, [[link,
+# type of routing], ...]]. The links listed are those whose tables can't state it: straight
+# through routing doesn't depend on it, and storage routing has a property for it.
+#
+# That property isn't saved. Only the start of a run sets it, from this option of the scenario, so
+# until then it has nothing to do with it. GetScenarioConfiguration would add a missing
+# configuration to the scenario. A new one, not added, gives the default.
+RUNOFF_ENTRY_SCRIPT = '''
+from System.Reflection import BindingFlags
+from RiverSystem.ScenarioConfiguration import CatchmentsConfiguration
+anywhere = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic
+saved = [c for c in scenario.GetType().GetField('_scenarioConfigurations', anywhere).GetValue(scenario)
+         if c.GetType().FullName == 'RiverSystem.ScenarioConfiguration.CatchmentsConfiguration']
+stated = ['RiverSystem.Flow.' + name for name in ('StorageRouting', 'StraightThroughRouting')]
+result = [(saved + [CatchmentsConfiguration()])[0].RunOffAtEnd,
+          [[link.DisplayName, link.FlowRouting.GetType().FullName] for link in scenario.Network.Links
+           if link.FlowRouting is not None and link.FlowRouting.GetType().FullName not in stated]]
 '''
 
 # Stops Source saving the results or log of a run to files, usually beside the project, and
@@ -500,13 +528,6 @@ class BundleExtractor(SourceExtractor):
         self._warn_of_ignored_data(paths)
         self._reload_data_sources(paths)
         self._extract_input_series(paths)
-
-    def reset_assurance_rules(self):
-        '''
-        Have Source set up its assurance rules again, as the start of a run does. This is a change to
-        the open project, so call it only once nothing more can stop the export.
-        '''
-        _query('ResetAssuranceManager', self.v.model._safe_run, 'scenario.Network.ResetAssuranceManager()')
 
     def write_csv(self, fn, df):
         # Without the time in the compressed file, so an unchanged project gives the same files
@@ -787,15 +808,35 @@ class BundleExtractor(SourceExtractor):
     def _extract_runoff_configuration(self):
         return self._extract_models_and_parameters('catchment.runoff', 'runoff_models', 'rr', attachments=True)
 
+    def _runoff_enters_at_start(self):
+        '''
+        Whether a run adds the runoff from a catchment at the start of its link. Refuse a project
+        where it does and the table of a link's routing can't say so.
+        '''
+        model = self.v.model
+        response = _query('where runoff enters links', model._safe_run, model._init_script() + RUNOFF_ENTRY_SCRIPT)
+        at_end, others = model.simplify_response(response['Response'])
+        if not at_end and others:
+            raise BundleError(
+                'The project is set to add the runoff from each catchment at the start of each link, not at its end. The '
+                'export can state that for storage routing, but not for the routing of: %s. If it doesn\'t matter for '
+                'your use, set the project to add the runoff at the end and save it under a new name' % ', '.join('%s (%s)' % (name, kind) for name, kind in others))
+        return not at_end
+
     def _extract_routing_configuration(self):
-        routing = self._extract_models_and_parameters('link.routing', 'routing_models', 'fr', attachments=True)
+        routing = self._extract_models_and_parameters(
+            'link.routing', 'routing_models', 'fr', attachments=True,
+            set_by_run={'link.ReceiveCatchmentFluxAtTop': self._runoff_enters_at_start()})
         self._extract_models_and_parameters('link.constituents', 'transportmodels', 'cr')
         return routing
 
-    def _extract_models_and_parameters(self, path, model_fn, param_prefix, attachments=False, **kwargs):
+    def _extract_models_and_parameters(self, path, model_fn, param_prefix, attachments=False, set_by_run=None, **kwargs):
         '''
         Write the table of models, and for each model type its parameter values and scalar
         input values and, with attachments, the time series and functions attached to it.
+
+        set_by_run: parameter -> the value that the start of a run gives it in every model, to export
+        in place of the current one.
 
         With attachments, returns the paths in the time series tables and the names in the function
         tables, each by the position of the element among all of them and the property's name.
@@ -827,6 +868,8 @@ class BundleExtractor(SourceExtractor):
             tables = _query(name, tabulate, *args, **dict(kwargs, **options))
             for m in types:
                 table = tables[m]
+                if prefix == param_prefix:
+                    table = table.assign(**{p: v for p, v in (set_by_run or {}).items() if p in table.columns})
                 missing = [p for p in properties[m] if p not in table.columns]
                 if missing:
                     raise BundleError('%s of %s: Source returned nothing for %s' % (
@@ -1162,10 +1205,10 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
     '''
     Export the project open in Source, through the Veneer client v, to a zip file.
 
-    Once nothing more can stop the export, Source's assurance rules are set up again in the open
-    project, as the start of a run does. Their settings stay as they are. with_results adds the daily flow
-    of each link. That runs the model, clears the runs held by Source and changes what it
-    records and saves, so use it on a project opened for the purpose.
+    Without the options below, nothing is changed in the open project.
+
+    with_results adds the daily flow of each link. That runs the model, clears the runs held by
+    Source and changes what it records and saves, so use it on a project opened for the purpose.
 
     allow_changes_in_memory permits giving the open project the values a run would use: a data
     source set to reload when a run starts is reloaded from its file. Without it, such a project is
@@ -1189,7 +1232,6 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
             extractor.check_results_possible()
         contents, manifest = _checked_contents(folder, model_name, status)
 
-        extractor.reset_assurance_rules()
         if with_results:
             extractor.extract_flow_results()
             contents, manifest = _checked_contents(folder, model_name, status)

@@ -75,7 +75,7 @@ python -m veneer.bundle --project ExampleProject.rsproj --veneer-exe FlowMatters
 ```
 
 * `--with-results` also runs the model and includes the daily flow of each link, for checking the imported model. It needs a daily model set to run as a single analysis.
-* `--port 9876`, in place of `--project` and `--veneer-exe`, exports the project already open in Source, with Veneer running and scripts allowed. **This makes one change to the open project**: just before the zip is written, Source sets up its assurance rules again, as the start of a run does. The settings of the rules, and everything else, stay as they are, so saving the project afterwards saves your own changes and nothing from the export. If the export stops with a reason below, nothing has been changed. `--with-results` isn't available, because it would change what the project records and clear its runs.
+* `--port 9876`, in place of `--project` and `--veneer-exe`, exports the project already open in Source, with Veneer running and scripts allowed. It changes nothing in the open project. `--with-results` isn't available, because it would change what the project records and clear its runs.
 * `--model-name` names the model. The default is the project file's name.
 
 With `--project`, the command opens the project, changes it in memory only and closes it without saving. That includes switching off any automatic saving of results, so `--with-results` leaves no files beside the project.
@@ -98,7 +98,7 @@ The exported values must be the ones a run in Source would use, so what happens 
 * the scenario is set up for river operations;
 * a plugin that isn't part of Source itself acts during a run. Remove its model from the project, or open the project in a Source without that plugin;
 * a catchment has a catchment model, or a link has a model from a plugin;
-* a link has a groundwater model, including Source's own. It moves water between the link and the groundwater, which changes the flow.
+* a link with storage routing has an active groundwater model, including Source's own. It moves water between the link and the groundwater, which changes the flow. Groundwater models that a run doesn't use don't matter.
 
 **Input sets.** The export uses the project's current input set. It stops if:
 
@@ -111,6 +111,7 @@ The exported values must be the ones a run in Source would use, so what happens 
 * a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
 * a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model, or on a property that isn't an input or parameter of its runoff or routing model;
 * several time series, or several functions, are on one property;
+* the project is set to add the runoff from each catchment at the start of its link, not at the end, and a link has routing other than storage routing or straight through routing. The export can't state it for other kinds;
 * the project has more than one constituent source;
 * two catchments, or two functional units of a catchment, have the same name.
 

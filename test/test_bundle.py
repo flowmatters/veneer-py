@@ -45,14 +45,16 @@ def _safe(name):
 
 # Methods that scripts call only to look something up
 LOOKUPS = {'append', 'endswith', 'insert', 'join', 'replace', 'splitlines', 'startswith', 'strip',
-           'Exists', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetType', 'GetUsedTimeSeries'}
+           'Exists', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetType', 'GetUsedTimeSeries',
+           'GetValue'}
 
 
 def _changes_the_project(script):
     '''Whether a script sets anything on an object, or calls a method not known to be a lookup.'''
     nodes = list(ast.walk(ast.parse(script)))
+    called = [n.func.value if isinstance(n.func, ast.Subscript) else n.func for n in nodes if isinstance(n, ast.Call)]
     return any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) for n in nodes) or any(
-        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr not in LOOKUPS for n in nodes)
+        isinstance(f, ast.Attribute) and f.attr not in LOOKUPS for f in called)
 
 
 class Row:
@@ -197,8 +199,7 @@ class StubModel:
         result = None
         if _changes_the_project(script):
             self.stub.events.append(next((name for name, sign in (
-                ('stop saving results', 'AutoExport'), ('reset assurance rules', 'ResetAssuranceManager'),
-                ('reload', '.Reload(')) if sign in script), script))
+                ('stop saving results', 'AutoExport'), ('reload', '.Reload(')) if sign in script), script))
         if 'AutoExport' in script:
             result = _response(self.stub.still_saving)
         elif 'find_owner' in script:
@@ -216,6 +217,8 @@ class StubModel:
                              for prop, names in row.functions.items() for name in names.split(',')]
             # The last item tells apart time series, or functions, of one name
             result = _response([u if len(u) == 8 else u + [u[5]] for u in uses])
+        elif 'CatchmentsConfiguration' in script:
+            result = _response([self.stub.runoff_at_end, self.stub.other_routing])
         elif 'UnaccountedDifferenceMode' in script:
             result = _response(self.stub.gauges)
         elif 'GetInstructions' in script:
@@ -255,6 +258,9 @@ class StubVeneer:
         self.reload_answer = ['reloaded', 0]
         self.reload_values = {}           # series -> its values once reloaded
         self.start_changes = []
+        # Only a run gives the links the saved option. Until then they say False, whatever it is
+        self.runoff_at_end = True
+        self.other_routing = []           # [link, type] for routing that's not storage or straight through
         self.constituent_sources = ['Default']
         self.areas = [('A', 'Forest', 4e6), ('B', 'Forest', 5e6)]
         fed = {'rainfall': [(RAIN, 'rain')], 'pet': [(RAIN, 'rain')]}
@@ -433,10 +439,8 @@ def extract(stub, dest):
 def write_bundle(stub, *args, **options):
     try:
         return veneer.bundle.write_bundle(stub, *args, **options)
-    except BundleError:
-        if not options:                  # else changes are asked for, some of which can fail
-            assert stub.events == []
-        raise
+    finally:
+        assert options or stub.events == []       # changes are made only if asked for
 
 
 def read(folder, name, **kwargs):
@@ -454,17 +458,12 @@ def test_units_and_constituents_are_listed(stub, tmp_path):
     assert json.loads((tmp_path/'constituents.json').read_text()) == ['TSS']
 
 
-def test_assurance_rules_are_reset_last(stub, tmp_path):
-    write_bundle(stub, tmp_path/'m.zip', 'Mini')
-    assert stub.model.scripts[-1] == 'scenario.Network.ResetAssuranceManager()'
-    assert stub.events == ['reset assurance rules']
-
-
 def test_changes_to_a_project_are_recognised():
     scripts = {name: re.sub('%[sd%]', lambda m: '%' if m.group() == '%%' else '1', value)
                for name, value in vars(veneer.bundle).items() if name.endswith('_SCRIPT')}
     assert {name for name, script in scripts.items() if _changes_the_project(script)} == {'RELOAD_SCRIPT', 'STOP_SAVING_SCRIPT'}
     assert _changes_the_project('scenario.Network.ResetAssuranceManager()')
+    assert _changes_the_project('x = scenario.GetScenarioConfiguration[CatchmentsConfiguration]()')    # adds a missing one
 
 
 def test_fu_areas_do_not_use_tables_endpoint(stub, tmp_path):
@@ -516,6 +515,67 @@ def test_model_and_value_tables(stub, tmp_path):
     assert list(read(tmp_path, 'rri-M')['rainfall']) == [0.5, 0.5]
     assert list(read(tmp_path, 'fr-R').columns) == ['NetworkElement', 'link.Length', 'x']
     assert list(read(tmp_path, 'fr-inputs-R').columns) == ['NetworkElement', 'link.RainFall']
+
+
+AT_TOP = 'link.ReceiveCatchmentFluxAtTop'
+
+
+@pytest.mark.parametrize('runoff_at_end', [True, False])
+@pytest.mark.parametrize('link_says', [False, True])          # as opened, or as the last run left it
+def test_where_runoff_enters_a_link_is_what_a_run_would_use(stub, tmp_path, runoff_at_end, link_says):
+    stub.model.types['R']['parameters'].append(AT_TOP)
+    stub.links.append(Row(('link 2',), 'R'))
+    for row in stub.links:
+        row.values[AT_TOP] = link_says
+    stub.runoff_at_end = runoff_at_end
+    extract(stub, tmp_path)
+    assert list(read(tmp_path, 'fr-R')[AT_TOP]) == [not runoff_at_end] * 2
+
+
+def test_runoff_at_the_start_of_a_link_whose_table_cannot_say_so_stops_the_export(stub, tmp_path):
+    stub.other_routing = [['link 1', 'Some.Lag'], ['link 2', 'Some.Lag']]
+    extract(stub, tmp_path)
+    stub.runoff_at_end = False
+    with pytest.raises(BundleError, match='start of each link.*link 1 .Some.Lag., link 2 .Some.Lag.'):
+        extract(stub, tmp_path)
+
+
+def _runoff_entry(monkeypatch, configurations, default=True, routing=()):
+    """What the script finds, for the configurations a scenario holds. It has no way to add one."""
+    module = types.ModuleType('RiverSystem.ScenarioConfiguration')
+    module.CatchmentsConfiguration = lambda: SourceObject(RunOffAtEnd=default)
+    reflection = types.ModuleType('System.Reflection')
+    reflection.BindingFlags = SourceObject(Instance=4, Public=16, NonPublic=32)
+    for name, m in (('RiverSystem', types.ModuleType('RiverSystem')), ('RiverSystem.ScenarioConfiguration', module),
+                    ('System', types.ModuleType('System')), ('System.Reflection', reflection)):
+        monkeypatch.setitem(sys.modules, name, m)
+
+    class Scenario(SourceObject):
+        def GetType(self):
+            held = SourceObject(GetValue=lambda scenario: configurations)
+            return SourceObject(GetField=lambda name, flags: held if name == '_scenarioConfigurations' else None)
+    links = [SourceObject(DisplayName='link %d' % i, FlowRouting=t and SourceObject(t)) for i, t in enumerate(routing)]
+    variables = {'scenario': Scenario(Network=SourceObject(Links=links))}
+    exec(veneer.bundle.RUNOFF_ENTRY_SCRIPT, variables)
+    return variables['result']
+
+
+def test_where_runoff_enters_comes_from_the_saved_option(monkeypatch):
+    other = SourceObject('RiverSystem.ScenarioConfiguration.FunctionsConfiguration')
+
+    def saved(at_end):
+        return SourceObject('RiverSystem.ScenarioConfiguration.CatchmentsConfiguration', RunOffAtEnd=at_end)
+    assert _runoff_entry(monkeypatch, [other, saved(False)]) == [False, []]
+    assert _runoff_entry(monkeypatch, [saved(True)], default=False) == [True, []]
+    assert _runoff_entry(monkeypatch, [other]) == [True, []]
+    assert _runoff_entry(monkeypatch, [], default=False) == [False, []]
+
+
+def test_links_whose_table_cannot_say_where_runoff_enters_are_found(monkeypatch):
+    routing = ['RiverSystem.Flow.StorageRouting', 'RiverSystem.Flow.StraightThroughRouting', None,
+               'RiverSystem.Flow.LaggedFlowRoutingWrapper']
+    assert _runoff_entry(monkeypatch, [], routing=routing) == [
+        True, [['link 3', 'RiverSystem.Flow.LaggedFlowRoutingWrapper']]]
 
 
 def test_inputs_table_names_the_series_source_uses(stub, tmp_path):
@@ -1087,9 +1147,10 @@ class SourceObject:
         self.__dict__.update(attributes)
 
     interfaces = ()
+    base_type = None
 
     def GetType(self):
-        return SourceObject(FullName=self.type_name,
+        return SourceObject(FullName=self.type_name, BaseType=self.base_type,
                             GetInterfaces=lambda: [SourceObject(Name=n) for n in self.interfaces])
 
 
@@ -1215,6 +1276,14 @@ def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, mon
     change(scenario)
     kind, _, name = scenario.owner(model(), monkeypatch, 'A - Forest:Rain')
     assert kind == 'other' and 'A - Forest:Rain' in name and 'Plugin.' in name
+
+
+@pytest.mark.parametrize('name', [
+    'LinkGWFluxModel', 'LinkGWHeadsModel', 'LinkGWNumericalModel', 'LinkGWSaturatedConnectionModel',
+    'LinkGWUnsaturatedConnectionModel'])
+def test_a_groundwater_model_of_source_itself_does_not_hide_leftovers(scenario, monkeypatch, name):
+    scenario.link.GroundWaterModels.append(SourceObject('RiverSystem.GWSWLink.' + name))
+    assert scenario.owner(Runoff(), monkeypatch)[0] == 'replaced'
 
 
 def test_a_runoff_model_a_generation_model_uses_is_not_called_replaced(scenario, monkeypatch):
@@ -1344,7 +1413,7 @@ def test_changes_in_memory_are_allowed_only_on_request(stub, tmp_path):
         write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert stub.events == [] and not list(tmp_path.iterdir())
     write_bundle(stub, tmp_path/'m.zip', 'Mini', allow_changes_in_memory=True)
-    assert stub.events == ['reload 0', 'reset assurance rules']
+    assert stub.events == ['reload 0']
 
 
 def _run_reload(monkeypatch, error=None, exists=True, flags=(True,), used=(True,), before=('rain',), names=('rain',),
@@ -1523,16 +1592,29 @@ def test_other_changes_at_the_start_of_a_run_are_found():
     assert _start_changes(sets, 'Dry', plugins=plugins) == [['plugin', 'Example.IPluginRunStart`1', 0]]
 
 
+def _link(name, models=(), active=None, plugins=(), routing=Routing()):
+    return SourceObject(DisplayName=name, PluginDataModels=list(plugins), GroundWaterModels=list(models),
+                        ActiveGroundwaterModel=active, FlowRouting=routing)
+
+
 def test_models_in_catchments_and_links_are_found():
     model = SourceObject('Example.Model')
     catchments = [SourceObject(DisplayName='Lower', CatchmentModels=None),
                   SourceObject(DisplayName='Upper', CatchmentModels=[model, model])]
-    links = [SourceObject(DisplayName='Reach 1', PluginDataModels=[model],
-                          GroundWaterModels=[SourceObject('RiverSystem.GWSWLink.LinkGWFluxModel')]),
-             SourceObject(DisplayName='Reach 2', PluginDataModels=[], GroundWaterModels=[])]
+    links = [_link('Reach 1', plugins=[model]), _link('Reach 2')]
     assert _start_changes({'Dry': ([], False, None, False)}, 'Dry', catchments=catchments, links=links) == [
         ['catchment', 'Upper', 'Example.Model'], ['catchment', 'Upper', 'Example.Model'],
-        ['link', 'Reach 1', 'Example.Model'], ['groundwater', 'Reach 1', 'RiverSystem.GWSWLink.LinkGWFluxModel']]
+        ['link', 'Reach 1', 'Example.Model']]
+
+
+def test_only_a_groundwater_model_that_a_run_uses_is_found():
+    flux, heads = [SourceObject('RiverSystem.GWSWLink.' + n) for n in ('LinkGWFluxModel', 'LinkGWHeadsModel')]
+    lag = SourceObject('RiverSystem.Flow.LaggedFlowRoutingWrapper')
+    derived = SourceObject('Example.Routing', base_type=Routing().GetType())
+    links = [_link('active', [heads, flux], flux), _link('inactive', [flux]), _link('lagged', [flux], flux, routing=lag),
+             _link('derived', [flux], flux, routing=derived), _link('without', [flux], flux, routing=None)]
+    assert _start_changes({'Dry': ([], False, None, False)}, 'Dry', links=links) == [
+        ['groundwater', n, 'RiverSystem.GWSWLink.LinkGWFluxModel'] for n in ('active', 'derived')]
 
 
 def test_elements_with_the_same_kind_of_model_are_listed_together(stub, tmp_path):
@@ -1640,7 +1722,7 @@ def test_a_failure_while_zipping_leaves_nothing(stub, tmp_path, monkeypatch):
     (tmp_path/'m.zip').write_bytes(b'old')
     monkeypatch.setattr(zipfile.ZipFile, 'write', disk_full)
     with pytest.raises(BundleError, match='disk full'):
-        veneer.bundle.write_bundle(stub, tmp_path/'m.zip', 'Mini')
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert [p.name for p in tmp_path.iterdir()] == ['m.zip'] and (tmp_path/'m.zip').read_bytes() == b'old'
 
 
@@ -1667,6 +1749,7 @@ def test_each_export_starts_from_an_empty_folder(stub, tmp_path):
 def test_results_are_optional(stub, tmp_path):
     names = zipfile.ZipFile(write_bundle(stub, tmp_path/'a.zip', 'M', with_results=True)).namelist()
     assert 'results/downstream_flow_volume.csv.gz' in names and 'results/units.json' in names
+    stub.events.clear()
     assert not any(n.startswith('results/') for n in
                    zipfile.ZipFile(write_bundle(stub, tmp_path/'b.zip', 'M')).namelist())
 
@@ -1739,8 +1822,8 @@ def test_a_failed_run_fails(stub, tmp_path):
 def test_saved_recorder_sets_are_cleared_before_the_run(stub, tmp_path):
     write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
     record = ('record', [{'RecordingElement': 'Downstream Flow Volume'}], [{}])
-    assert stub.events[0] == 'reset assurance rules' and stub.events[-1] == 'run'
-    assert set(map(str, stub.events[1:-1])) == {
+    assert stub.events[-1] == 'run'
+    assert set(map(str, stub.events[:-1])) == {
         'clear recorder sets', 'stop saving results', 'drop runs', str(record)}
     assert stub.events.index('clear recorder sets') < stub.events.index(record)
 
@@ -1761,7 +1844,7 @@ def test_private_text_in_a_project_to_be_run_is_found_before_it_is_changed(stub,
 
 def test_an_open_project_is_not_run_without_results(stub, tmp_path):
     write_bundle(stub, tmp_path/'m.zip', 'Mini')
-    assert stub.events == ['reset assurance rules']
+    assert stub.events == []
 
 
 # --- Private text
@@ -1897,7 +1980,7 @@ def test_command_reloads_data_only_in_a_project_it_opened(stub, started, tmp_pat
     assert main(['--port', '9950', '--out', str(tmp_path/'m.zip')]) == 1
     assert 'Reload on Run' in capsys.readouterr().err and stub.events == []
     assert main(_project_args(tmp_path)) == 0
-    assert stub.events == ['reload 0', 'reset assurance rules']
+    assert stub.events == ['reload 0']
     assert 'Reloaded' in caplog.text             # shown to whoever runs the command
 
 
