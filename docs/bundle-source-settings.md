@@ -1,0 +1,85 @@
+# Source settings and the Ockwa export
+
+`veneer.bundle` must export the values a run in Source would use, or stop. This table lists the settings saved in a Source project that needed a decision: whether each is exported, stops the export, or has no effect on flow.
+
+**Use it to check the next Source version.** It was made from Source 6.10, from its persistence mappings (`.hbm.xml`) and by reading what its classes do in a run. Compare the saved properties of these classes in the new version with this list, and look into any that are new or behave differently. For 5.30 and 5.50, only the export of an ordinary project was checked.
+
+**What it covers.** Confluence and gauge nodes; links with storage, straight through or lag routing; catchments and functional units; the runoff models SimHyd, GR4J, Sacramento, AWBM, SURM and observed runoff; and the scenario options and input data a run reads. For other types of node the export gives the type, but not all the settings.
+
+Saved properties that aren't listed are exported as they are, are part of a setting below, or are only identifiers, display, log and result file settings, constituents or orders.
+
+"Refused" means the export stops and names the element. `UNSTATED_SCRIPT` and `START_CHANGES_SCRIPT` in `veneer/bundle.py` find most of these.
+
+## Links
+
+| Property | Decision | Reason |
+|---|---|---|
+| `Deactivated` | refused | flow isn't routed, and the runoff from the catchment is lost |
+| `FlowVsLossGainTable` | refused if any loss or gain isn't 0 | only storage routing uses it |
+| `RatingCurveLibrary` | refused with dead storage, or with widths and rain or evaporation | only storage routing uses it. Otherwise no effect |
+| `Evaporation`, `RainFall`, `TimeSeriesFlux` | exported | the first two have no effect without a rating curve |
+| `GroundWaterActive`, `GroundWaterModels` | refused if active with storage routing | moves water in or out of the link. Otherwise no effect |
+| `PluginDataModels` | refused | can change the link during a run |
+| `NumberOfDivisions` | exported | lag routing sets its own; straight through routing doesn't use it |
+| `TravelTime` | no effect | worked out again when a run starts |
+| `RoutingOrdering`, `Elevation` | no effect | orders; water levels |
+
+## Routing
+
+| Property | Decision | Reason |
+|---|---|---|
+| Storage routing: `UseAnalyticalSolution` | refused | a different calculation, which ignores runoff |
+| Storage routing: `IsGeneric`, `Piecewises` | refused if `IsGeneric` is off | a run then uses the table of travel times |
+| Storage routing: `InflowBias`, `RoutingPower` | exported as a run rounds them | a bias within 0.001 of 0 becomes 0; if it isn't, a power within 0.001 of 1 becomes 1 |
+| Storage routing: `InitFlow`, `InitStorage`, `IsInitFlow` | exported | with `IsInitFlow` on and `InitFlow` 0, a run still uses `InitStorage` |
+| Storage routing: `AverageRegFlow`, `TriangularWeir` | no effect | travel time for orders; only for the reach of a weir |
+| Lag routing: `InitialStorage` | refused if the lag is at least half a time step | the water flows out in the run. A shorter lag is rounded to 0, and the water stays |
+| Lag routing: `lag` | no effect | worked out from `LagTimeInSeconds`, which is exported |
+
+## Nodes
+
+| Property | Decision | Reason |
+|---|---|---|
+| `Deactivated` | refused if it changes flow | skips the node's model. A confluence or gauge with at most one link in and one out passes on the same flow either way |
+| `_flowPartitioning`, `_downstreamLinks` | refused on a confluence or gauge that splits flow or has more than one link downstream | the network shows only the type of the node's model. A plain splitter is shown as one |
+| Confluence: `ConfluenceOrdering` | no effect | shares orders between branches |
+| Gauge: `UnaccountedDifferenceMode` | refused if on | changes flow to match the observations |
+| Gauge: `GaugingFlow` | left out, with a warning if it is a time series | not used while that mode is off |
+| Gauge: `ForecastModel`, `RatingCurveLibrary` | no effect | river operations, which are refused; water levels |
+
+## Catchments and functional units
+
+| Property | Decision | Reason |
+|---|---|---|
+| Catchment: `_link` | exported; a second catchment on one link refused | a run uses only the first. A catchment without a link isn't run, and the network shows it has none |
+| Catchment: `CatchmentModels` | refused | can change the flow from the catchment |
+| Catchment: `AreaCharacteristic` | no effect | a run uses the areas of the functional units |
+| Functional unit: `isActive` | refused if off, unless the area is 0 | it isn't run, so gives no runoff |
+| Functional unit: `FunctionalUnitDamCharacteristic` | no effect | a run doesn't read it |
+| AWBM: `_A1`, `_A2` | exported | the third area is worked out from them |
+| SURM: `fieldCapacityFraction` | exported | limited when it is set, not in a run |
+
+## Scenario
+
+| Property | Decision | Reason |
+|---|---|---|
+| `RunOffAtEnd` | exported, or refused if off with routing whose tables can't state it | where runoff enters the link. The saved value on each link is replaced when a run starts |
+| `SelectedInputSet` | exported; refused if it holds changes to the model | a run applies the changes. It uses the data of the topmost input set |
+| `SnapshotRunningConfiguration`, `SnapshotContainer` | refused if the run starts from a snapshot | taking snapshots only records |
+| `_operationsMaster`, `OperationsForecastManager` | refused if river operations are on | can replace inputs |
+| `PluginDataModels` | refused if a model that isn't part of Source acts in a run | what it changes isn't known |
+| `NumberOfRuns` | no effect | only for analyses of several runs |
+| `RunSeparateNetworksInParallel`, `ProcessCatchmentsInParallel`, `ProcessWaterUserOrdersInParallel` | no effect | same calculations |
+| `StorageStrategy`, `WeirStrategy` | no effect | storages and weirs only |
+| Mass balance `ToleranceLimit`; assurance `Entries`, `IsEnabled` | no effect | only checks, though a rule can stop a run |
+| `UseLegacyDateRanges` | no effect without functions | the export names the functions |
+| `ExecutionOrderRules` | no effect | upstream still runs before downstream |
+| `LateralLinks`, `ConveyanceLinks`, `WetlandConfiguration` | no effect | only for licensing and wetland nodes |
+| `_waterAccountingModel`, `ConstraintManager`, `TradeManager`, `NewOwnershipManager`, `OrderingConfiguration`, `FlowManagerContainer` | no effect | orders, ownership and extraction, which confluences and gauges don't have |
+
+## Input data
+
+| Property | Decision | Reason |
+|---|---|---|
+| `AggregationMethod` | refused if a series on a runoff model, link or routing has a shorter time step than the run | Source aggregates it, or won't run the project if no method is set. Otherwise no effect |
+| `ReloadOnRun` | reloaded first with `--project`; refused with `--port` | a run reads the file again |

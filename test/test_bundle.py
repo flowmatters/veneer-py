@@ -16,6 +16,7 @@ import time
 import types
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import unquote
 
 import pandas as pd
@@ -1664,14 +1665,49 @@ def test_settings_that_no_table_states_stop_the_export(stub, tmp_path):
         extract(stub, tmp_path)
 
 
-KINDS = ['link off', 'node off', 'splits flow', 'analytical', 'piecewise', 'losses', 'rating curve', 'lag storage',
-         'unit off', 'shared link', 'aggregated']
+# Each kind of setting that the script reports, and what the README says of it
+KINDS = {
+    'link off': 'a link is deactivated',
+    'node off': 'So is a node, if that changes the flow',
+    'splits flow': 'a confluence or a gauge also splits flow',
+    'analytical': 'uses the analytical solution',
+    'piecewise': 'a piecewise table of travel times',
+    'losses': 'losses and gains that depend on the flow',
+    'rating curve': 'has a rating curve with dead storage',
+    'lag storage': 'a link with lag routing holds water at the start of the run',
+    'unit off': 'a functional unit is switched off',
+    'shared link': 'two catchments are on the same link',
+    'aggregated': 'Source aggregates such a series',
+    'not aggregated': 'no aggregation method is set for it',
+}
 
 
-@pytest.mark.parametrize('kind', KINDS)
+def test_the_script_the_messages_and_the_readme_cover_the_same_kinds_of_setting():
+    script = ast.parse(veneer.bundle.UNSTATED_SCRIPT % repr('Dry'))
+    reported = [call.args[0].elts[0] for call in ast.walk(script)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'append'
+                and ast.dump(call.func.value) == ast.dump(ast.parse('result', mode='eval').body)]
+    kinds = {ast.literal_eval(kind) for kind in reported}
+    assert kinds == set(veneer.bundle.UNSTATED) == set(KINDS)
+
+    # The README has them together, so no line among them may be about something else
+    readme = (Path(__file__).parents[1] / 'README.md').read_text(encoding='utf-8').splitlines()
+    lines = {kind: [n for n, line in enumerate(readme) if text in line] for kind, text in KINDS.items()}
+    assert {kind: len(found) for kind, found in lines.items()} == dict.fromkeys(KINDS, 1)
+    found = {n for (n,) in lines.values()}
+    assert found == set(range(min(found), max(found) + 1))
+
+
+@pytest.mark.parametrize('kind', sorted(KINDS))
 def test_every_kind_of_setting_has_a_message(stub, tmp_path, kind):
     stub.unstated = [[kind, 'Some name']]
     with pytest.raises(BundleError, match='Some name'):
+        extract(stub, tmp_path)
+
+
+def test_a_series_that_source_would_not_run_with_is_said_to_be_one(stub, tmp_path):
+    stub.unstated = [['not aggregated', 'climate / rain']]
+    with pytest.raises(BundleError, match="no aggregation method.*Source won't run.*: climate / rain"):
         extract(stub, tmp_path)
 
 
@@ -1691,7 +1727,8 @@ def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=()):
     """
     What the script finds, in a run with a daily time step.
 
-    data: (name, seconds of its time step, how it is aggregated, whether used). uses: (object, property)
+    data: (name, seconds of its time step, how it is aggregated, the objects it is used on)
+    uses: (object, property) for the functions
     """
     tools = types.ModuleType('TIME.DataTypes.TimeTools')
     tools.SmallerTimeStep = lambda a, b: a if a.seconds <= b.seconds else b
@@ -1708,8 +1745,8 @@ def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=()):
                      Data=SourceObject(TimeSeries=SourceObject(timeStep=Step(seconds=s)))) for _, s, method, _ in data]
     ignored = Series(DataInformation=SourceObject(AggregationMethod='Sum'),       # for another input set
                      Data=SourceObject(TimeSeries=SourceObject(timeStep=Step(seconds=60))))
-    details = [SourceObject(Name=name, Usages=[SourceObject(ReflectedItem=None)] if used else [], AssociatedData=[s, ignored])
-               for (name, _, _, used), s in zip(data, series)]
+    details = [SourceObject(Name=name, Usages=[usage(x, 'rainfall') for x in targets], AssociatedData=[s, ignored])
+               for (name, _, _, targets), s in zip(data, series)]
     item = SourceObject(DataSource=SourceObject(Data=series))
     dry = SourceObject(Name='Dry')
     network = SourceObject(
@@ -1796,7 +1833,8 @@ def test_deactivated_nodes_that_change_flow_are_found(monkeypatch):
 
 def test_units_and_catchments_that_a_run_leaves_out_are_found(monkeypatch):
     def unit(name, active, area):
-        return SourceObject(IsActive=active, areaInSquareMeters=area, definition=SourceObject(Name=name))
+        return SourceObject(IsActive=active, areaInSquareMeters=area, definition=SourceObject(Name=name),
+                            rainfallRunoffModel=None)
     first, second = SourceObject(DisplayName='link 1'), SourceObject(DisplayName='link 2')
     catchments = [
         SourceObject(DisplayName='A', DownstreamLink=first, FunctionalUnits=[unit('Forest', False, 5.0), unit('Crop', True, 5.0)]),
@@ -1807,10 +1845,25 @@ def test_units_and_catchments_that_a_run_leaves_out_are_found(monkeypatch):
     assert _unstated(monkeypatch, catchments=catchments) == [['unit off', 'A / Forest'], ['shared link', 'C (link 1)']]
 
 
-def test_series_that_a_run_aggregates_are_found(monkeypatch):
-    data = [('hourly', 3600, 'Sum', True), ('daily', 86400, 'Sum', True), ('monthly', 2592000, 'Sum', True),
-            ('unused', 3600, 'Sum', False), ('without', 3600, 'NotSet', True), ('unknown', 3600, None, True)]
-    assert _unstated(monkeypatch, data=data) == [['aggregated', 'climate / hourly']]
+def test_shorter_series_that_reach_the_tables_are_found(monkeypatch):
+    runoff, link = SourceObject(), _settings('link 1')
+    unit = SourceObject(IsActive=True, areaInSquareMeters=5.0, definition=SourceObject(Name='Forest'),
+                        rainfallRunoffModel=runoff)
+    catchment = SourceObject(DisplayName='A', DownstreamLink=None, FunctionalUnits=[unit])
+    gauge, replaced = Gauge(), SourceObject('Some.RunoffModel')
+    data = [('hourly', 3600, 'Sum', [runoff]), ('on a link', 3600, 'Sum', [link]),
+            ('on routing', 3600, 'Sum', [link.FlowRouting]), ('on both', 3600, 'Sum', [gauge, runoff]),
+            ('no method', 3600, 'NotSet', [runoff]), ('unknown', 3600, None, [runoff]),
+            # A run's time step or longer
+            ('daily', 86400, 'Sum', [runoff]), ('daily, no method', 86400, 'NotSet', [runoff]),
+            ('monthly', 2592000, 'Sum', [runoff]),
+            # These don't reach the tables
+            ('unused', 3600, 'Sum', []), ('observed', 3600, 'Sum', [gauge]), ('left over', 3600, 'Sum', [replaced]),
+            ('observed, no method', 3600, 'NotSet', [gauge]), ('left over, no method', 3600, 'NotSet', [replaced])]
+    assert _unstated(monkeypatch, links=[link], catchments=[catchment], data=data) == [
+        ['aggregated', 'climate / hourly'], ['aggregated', 'climate / on a link'],
+        ['aggregated', 'climate / on routing'], ['aggregated', 'climate / on both'],
+        ['not aggregated', 'climate / no method'], ['not aggregated', 'climate / unknown']]
 
 
 # --- Analysis type

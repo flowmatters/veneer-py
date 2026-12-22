@@ -409,7 +409,7 @@ for m in models:
 '''
 
 # Lists the settings saved with the project that change the flow in a run and that no table states, as
-# [kind, name]. UNSTATED has the kinds. A setting that makes no difference to the flow is left out:
+# [kind, name]. UNSTATED has the kinds, and docs/bundle-source-settings.md every setting considered. A setting that makes no difference to the flow is left out:
 #   only storage routing reads a link's tables of losses and rating curves. A rating curve matters if
 #     the last point has dead storage, or if its widths let rain or evaporation act on the link
 #   water that lag routing holds at the start of a run stays there if the lag, rounded to whole time
@@ -419,7 +419,9 @@ for m in models:
 #   the network gives a node's type as its model's, so it doesn't show that a confluence or a gauge also
 #     splits flow. One with two links downstream and no rule to split flow gives it to neither
 #   a run looks for one catchment for each link, and takes the first
-#   an input is aggregated only if its time step is shorter than the run's
+#   a series is aggregated only if its time step is shorter than the run's, and without a method for it
+#     Source won't run. Series on nothing the tables cover, eg a gauge's observed flow or a model that
+#     has been replaced, are left to _check_uses
 UNSTATED_SCRIPT = STORAGE_ROUTING_SCRIPT + '''
 import TIME.DataTypes.TimeTools as TimeTools
 network = scenario.Network
@@ -477,9 +479,13 @@ for node in network.Nodes:
             node.FlowPartitioning is not None or len(node.DownstreamLinks) > 1):
         result.append(['splits flow', node.Name])
 
+tabled = {}        # what the tables state the series of
+for link in network.Links:
+    tabled[link] = tabled[link.FlowRouting] = True
 taken = []
 for c in network.Catchments:
     for fu in c.FunctionalUnits:
+        tabled[fu.rainfallRunoffModel] = True
         # Source doesn't run a unit with an area of 0, to this precision
         if not fu.IsActive and fu.areaInSquareMeters > 1e-8:
             result.append(['unit off', c.DisplayName + ' / ' + fu.definition.Name])
@@ -493,11 +499,16 @@ for group in network.DataManager.DataGroups:
     item = group.GetInputSetItem(input_set)
     data = [] if item is None else list(item.DataSource.Data)
     for detail in group.DataDetails:
-        if len(detail.Usages) > 0 and any(
-                d.DataInformation is not None and str(d.DataInformation.AggregationMethod) != 'NotSet'
-                and not TimeTools.SmallerTimeStep(step, d.Data.TimeSeries.timeStep) == step
-                for d in detail.AssociatedData if any(d is x for x in data)):
-            result.append(['aggregated', group.Name + ' / ' + detail.Name])
+        shorter = [d for d in detail.AssociatedData if any(d is x for x in data)
+                   and not TimeTools.SmallerTimeStep(step, d.Data.TimeSeries.timeStep) == step]
+        if not shorter or not any(usage.ReflectedItem is not None and usage.ReflectedItem.TargetObject is not None
+                                  and usage.ReflectedItem.TargetObject in tabled for usage in detail.Usages):
+            continue
+        name = group.Name + ' / ' + detail.Name
+        if any(d.DataInformation is None or str(d.DataInformation.AggregationMethod) == 'NotSet' for d in shorter):
+            result.append(['not aggregated', name])
+        else:
+            result.append(['aggregated', name])
 '''
 
 # What to say of each kind above
@@ -513,8 +524,10 @@ UNSTATED = {
     'lag storage': 'links with lag routing that hold water at the start of the run',
     'unit off': 'functional units that are switched off, which give no runoff',
     'shared link': 'catchments whose runoff Source ignores, as another catchment is on the same link',
-    'aggregated': 'time series with a shorter time step than the run, which Source aggregates in a way the export '
-                  'doesn\'t state',
+    'aggregated': 'input time series with a shorter time step than the run, which Source aggregates in a way the '
+                  'export doesn\'t state (use series with the time step of the run)',
+    'not aggregated': 'input time series with a shorter time step than the run and no aggregation method, so Source '
+                      'won\'t run the project (use series with the time step of the run)',
 }
 
 # Says where the runoff from a link's catchment enters it in a run, as [whether at the end, [[link,
@@ -724,8 +737,8 @@ class BundleExtractor(SourceExtractor):
         for kind, name in model.simplify_response(response) or []:
             found.setdefault(kind, []).append(name)
         if found:
-            raise BundleError('The project has settings that change the flow in a run, and the export can\'t include them: '
-                              '%s. If the model can do without them, change them in Source and save the project under a '
+            raise BundleError('The project has settings that the export can\'t include, and that change the flow in a run '
+                              'or prevent one: %s. If the model can do without them, change them in Source and save the project under a '
                               'new name' % '; '.join('%s: %s' % (UNSTATED[kind], ', '.join(names))
                                                      for kind, names in found.items()))
 
