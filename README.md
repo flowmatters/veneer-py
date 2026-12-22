@@ -75,12 +75,12 @@ python -m veneer.bundle --project ExampleProject.rsproj --veneer-exe FlowMatters
 ```
 
 * `--with-results` also runs the model and includes the daily flow of each link, for checking the imported model. It needs a daily model set to run as a single analysis.
-* `--port 9876`, in place of `--project` and `--veneer-exe`, exports the project already open in Source, with Veneer running and scripts allowed. **This switches off Source's assurance rules in the open project**, so don't save the project afterwards unless you want that. `--with-results` isn't available, because it would change what the project records and clear its runs.
+* `--port 9876`, in place of `--project` and `--veneer-exe`, exports the project already open in Source, with Veneer running and scripts allowed. **This makes one change to the open project**: just before the zip is written, Source sets up its assurance rules again, as the start of a run does. The settings of the rules, and everything else, stay as they are, so saving the project afterwards saves your own changes and nothing from the export. If the export stops with a reason below, nothing has been changed. `--with-results` isn't available, because it would change what the project records and clear its runs.
 * `--model-name` names the model. The default is the project file's name.
 
 With `--project`, the command opens the project, changes it in memory only and closes it without saving. That includes switching off any automatic saving of results, so `--with-results` leaves no files beside the project.
 
-If the export can't be complete, it stops with the reason.
+If the export can't be complete, it stops with the reason. The reasons are listed below.
 
 It also stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source in Source, then export again. Two things to know about this check:
 
@@ -89,20 +89,36 @@ It also stops if it would include a file path or your user name, including a pat
 
 The exported values must be the ones a run in Source would use, so what happens when a run starts matters too.
 
-**Data sources set to reload their file on each run (Reload on Run).** With `--project`, the ones the export needs are reloaded from their files first, as a run does, and the command says which. The files must be where the project expects them. It stops if a file is missing, can't be read, no longer has the series the project uses or doesn't cover the period of the run, or if the series come from another scenario instead of a file. With `--port`, the open project is left alone and the export stops: reload the data source in Source and turn off Reload on Run for it, or close Source and use `--project`.
+**Data sources set to reload their file on each run (Reload on Run).** With `--project`, the ones the export needs are reloaded from their files first, as a run does, and the command says which. The files must be where the project expects them. It stops if a file is missing, can't be read, no longer has the series the project uses or doesn't cover the period of the run, or if the series come from another scenario instead of a file. With `--port`, the open project is left alone and the export stops. Either reload the data source in Source and turn off Reload on Run for it, or save the project, close Source and use `--project`. Saving keeps every change you have made since opening the project, and nothing from the export. Series that the model doesn't use, and kinds of data source that Source never reloads, don't matter.
 
 **Other changes at the start of a run.** The export stops, and says what to do, if:
 
 * the current input set, or one it inherits from, holds changes to the model, typed in or read from a file, or its file is missing or can't be read;
 * the run starts from a snapshot;
 * the scenario is set up for river operations;
-* a plugin that isn't part of Source itself acts during a run.
+* a plugin that isn't part of Source itself acts during a run. Remove its model from the project, or open the project in a Source without that plugin;
+* a catchment has a catchment model, or a link has a model from a plugin;
+* a link has a groundwater model, including Source's own. It moves water between the link and the groundwater, which changes the flow.
 
 **Input sets.** The export uses the project's current input set. It stops if:
 
-* a data source the model uses has no data for that input set, or for any it inherits from;
-* the data can't be told apart by name: two input sets have names that differ only in characters such as `#` or `:`, or every input set of the data in use is also given to other data in the same data source;
+* a data source the model uses has no data for that input set or, if it inherits from others, for the topmost of them. Source uses only the data of the topmost input set. Data that a set below it has of its own are ignored in a run, so the export ignores them too, with a warning;
+* the data can't be told apart by name: two input sets have the same name, or names that differ only in characters such as `#` or `:`, or every input set of the data in use is also given to other data in the same data source;
 * Veneer and Source don't list the same data sources. Close and reopen the project, then try again.
+
+**Parts of the model the export can't describe.** It stops if:
+
+* a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
+* a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model, or on a property that isn't an input or parameter of its runoff or routing model;
+* several time series, or several functions, are on one property;
+* the project has more than one constituent source;
+* two catchments, or two functional units of a catchment, have the same name.
+
+**Input time series.** It stops if a series is empty, if two series of a data source have the same name, or names that differ only in characters such as `#` or `:`, or if Source runs with a different column of the data from the one of that name.
+
+**Results (`--with-results`).** It stops if the project isn't set to a single run with a daily time step, has no links, or has a link with the same name as another link or a node. It also stops if Source would still save files after the run, or if the run fails or doesn't give a flow for every link and day.
+
+It also stops if Source or Veneer gives an incomplete answer, such as values for only some of the models. The message names what was asked for.
 
 Source can keep the time series and functions of a runoff or routing model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
 

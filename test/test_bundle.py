@@ -24,7 +24,7 @@ import pytest
 import veneer
 import veneer.bundle
 import veneer.manage
-from veneer.bundle import BundleError, BundleExtractor, main, write_bundle
+from veneer.bundle import BundleError, BundleExtractor, main
 from veneer.server_side import VeneerNetworkElementActions
 from veneer.utils import simplify_response
 
@@ -41,6 +41,18 @@ def _response(value):
 
 def _safe(name):
     return name.replace('#', '').replace('/', '%2F').replace(':', '')
+
+
+# Methods that scripts call only to look something up
+LOOKUPS = {'append', 'endswith', 'insert', 'join', 'replace', 'splitlines', 'startswith', 'strip',
+           'Exists', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetType', 'GetUsedTimeSeries'}
+
+
+def _changes_the_project(script):
+    '''Whether a script sets anything on an object, or calls a method not known to be a lookup.'''
+    nodes = list(ast.walk(ast.parse(script)))
+    return any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) for n in nodes) or any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr not in LOOKUPS for n in nodes)
 
 
 class Row:
@@ -183,10 +195,13 @@ class StubModel:
     def _safe_run(self, script):
         self.scripts.append(script)
         result = None
+        if _changes_the_project(script):
+            self.stub.events.append(next((name for name, sign in (
+                ('stop saving results', 'AutoExport'), ('reset assurance rules', 'ResetAssuranceManager'),
+                ('reload', '.Reload(')) if sign in script), script))
         if 'AutoExport' in script:
-            self.stub.events.append('stop saving results')
             result = _response(self.stub.still_saving)
-        elif 'Usages' in script:
+        elif 'find_owner' in script:
             uses = list(self.stub.other_uses)
             for kind, rows in (('runoff', self.stub.runoff), ('routing', self.stub.links)):
                 for position, row in enumerate(rows):
@@ -206,12 +221,12 @@ class StubModel:
         elif 'GetInstructions' in script:
             result = _response(self.stub.start_changes)
         elif '.Reload(' in script:
-            self.stub.events.append('reload %s' % script.split('DataGroups[')[1].split(']')[0])
+            self.stub.events[-1] += ' ' + script.split('DataGroups[')[1].split(']')[0]
             result = _response(self.stub.reload_answer)
             for series in self.stub.series.values():
                 series.update(self.stub.reload_values)
         elif 'GetInputSetItem' in script:
-            result = _response([[name, self.stub.used_item()] for name in self.stub.series])
+            result = _response(self.stub.used_items())
         elif 'InputSets' in script:
             result = _response(self.stub.input_sets)
         return {'Exception': None, 'Response': result}
@@ -236,6 +251,7 @@ class StubVeneer:
         self.items = None                 # the input sets of each item of a data source, if not one each
         self.parents = {}                 # input set -> its parent
         self.reloads = None               # the input sets of an item that is reloaded for a run
+        self.only_flagged = False         # whether Source leaves that item alone, though it is set to reload
         self.reload_answer = ['reloaded', 0]
         self.reload_values = {}           # series -> its values once reloaded
         self.start_changes = []
@@ -260,7 +276,7 @@ class StubVeneer:
         self.end_date = '2007-01-03'
         self.timestep_seconds = 86400.0
         self.still_saving = []
-        self.events = []
+        self.events = []                  # everything that changes the project
         self.run_status = 'RunSuccess'
         self.results = [('link 1', 'Downstream Flow Volume', [10.0, 20.0, 30.0]),
                         ('Outlet', 'Downstream Flow Volume', [11.0, 21.0, 31.0]),
@@ -321,14 +337,21 @@ class StubVeneer:
 
     def used_item(self):
         '''The position of the item Source uses, as Source 6.10 chooses it, or -1.'''
-        items = self.item_sets()
-        name = self.selected or self.input_sets[0]
-        while name is not None:
-            for i, sets in enumerate(items):
-                if name in sets:
-                    return i
-            name = self.parents.get(name)
-        return -1
+        top = self.lineage()[-1]
+        return next((i for i, sets in enumerate(self.item_sets()) if top in sets), -1)
+
+    def lineage(self):
+        '''The current input set, and those it inherits from, up to the topmost.'''
+        names = [self.selected or self.input_sets[0]]
+        while names[-1] in self.parents:
+            names.append(self.parents[names[-1]])
+        return names
+
+    def used_items(self):
+        items, used = self.item_sets(), self.used_item()
+        ignored = [n for n in self.lineage()[:-1] if any(n in sets for i, sets in enumerate(items) if i != used)]
+        reloads = used >= 0 and items[used] == self.reloads and not self.only_flagged
+        return [self.lineage()[-1], [[name, used, ignored, reloads] for name in self.series]]
 
     # --- Veneer
 
@@ -401,7 +424,19 @@ def stub():
 
 
 def extract(stub, dest):
-    BundleExtractor(stub, str(dest)).extract_source_config()
+    try:
+        BundleExtractor(stub, str(dest)).extract_source_config()
+    finally:
+        assert stub.events == []         # refused or not, the project is as it was
+
+
+def write_bundle(stub, *args, **options):
+    try:
+        return veneer.bundle.write_bundle(stub, *args, **options)
+    except BundleError:
+        if not options:                  # else changes are asked for, some of which can fail
+            assert stub.events == []
+        raise
 
 
 def read(folder, name, **kwargs):
@@ -419,9 +454,17 @@ def test_units_and_constituents_are_listed(stub, tmp_path):
     assert json.loads((tmp_path/'constituents.json').read_text()) == ['TSS']
 
 
-def test_assurance_rules_are_reset(stub, tmp_path):
-    extract(stub, tmp_path)
-    assert 'scenario.Network.ResetAssuranceManager()' in stub.model.scripts
+def test_assurance_rules_are_reset_last(stub, tmp_path):
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert stub.model.scripts[-1] == 'scenario.Network.ResetAssuranceManager()'
+    assert stub.events == ['reset assurance rules']
+
+
+def test_changes_to_a_project_are_recognised():
+    scripts = {name: re.sub('%[sd%]', lambda m: '%' if m.group() == '%%' else '1', value)
+               for name, value in vars(veneer.bundle).items() if name.endswith('_SCRIPT')}
+    assert {name for name, script in scripts.items() if _changes_the_project(script)} == {'RELOAD_SCRIPT', 'STOP_SAVING_SCRIPT'}
+    assert _changes_the_project('scenario.Network.ResetAssuranceManager()')
 
 
 def test_fu_areas_do_not_use_tables_endpoint(stub, tmp_path):
@@ -646,7 +689,7 @@ def test_input_set_name_with_special_characters(stub, tmp_path):
     stub.input_sets = [DEFAULT, name]; stub.selected = name
     extract(stub, tmp_path)
     assert stub.series_requests == [('rain', 'rain', 'Ann\'s "50%2525" wet%25252Fdry 2')]
-    script = next(s for s in stub.model.scripts if 'Usages' in s)
+    script = next(s for s in stub.model.scripts if 'find_owner' in s)
     assert ast.literal_eval(re.search(r's\.Name == (.*)\]\[0\]', script).group(1)) == name
     assert set(read(tmp_path, 'rr-inputs-M')['pet']) == {'/dataSources/rain/%s/rain' % name}
     assert json.loads((tmp_path/'run_config.json').read_text())['input_set'] == name
@@ -675,12 +718,31 @@ def test_a_parent_input_set_supplies_the_series(stub, tmp_path):
     assert list(json.loads((tmp_path/'input_series.json').read_text())) == [path]
 
 
-def test_the_nearest_ancestor_with_data_supplies_the_series(stub, tmp_path):
+def _inheriting(stub, *without_data):
     stub.input_sets = [DEFAULT, 'Dry', 'Drier', 'Driest']; stub.selected = 'Driest'
-    stub.sets_without_data = ['Drier', 'Driest']
+    stub.sets_without_data = list(without_data)
     stub.parents = {'Driest': 'Drier', 'Drier': 'Dry', 'Dry': DEFAULT}
-    extract(stub, tmp_path)
-    assert stub.series_requests == [('rain', 'rain', 'Dry')]
+
+
+@pytest.mark.parametrize('without_data, ignored', [
+    (['Dry', 'Drier', 'Driest'], []), (['Dry', 'Drier'], ['Driest']), (['Drier'], ['Driest', 'Dry'])])
+def test_the_topmost_input_set_supplies_the_series(stub, tmp_path, caplog, without_data, ignored):
+    _inheriting(stub, *without_data)
+    stub.series['unused'] = {'x': [0.0, 0.0, 0.0]}
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    assert stub.series_requests == [('rain', 'rain', DEFAULT)]
+    assert list(read(tmp_path, 'input_series').columns) == ['/dataSources/rain/Driest/rain']
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == (1 if ignored else 0)
+    assert all('rain' in m and 'for input set%s %s,' % ('s' if len(ignored) > 1 else '', ', '.join(ignored)) in m
+               and 'ignores' in m and DEFAULT in m for m in messages)
+
+
+def test_a_topmost_input_set_without_data_stops_the_export(stub, tmp_path):
+    _inheriting(stub, DEFAULT)                     # though the others have data
+    with pytest.raises(BundleError, match='data source rain has no data for input set %s, .*Driest' % DEFAULT):
+        extract(stub, tmp_path)
 
 
 @pytest.mark.parametrize('items', [
@@ -981,7 +1043,7 @@ def test_two_series_that_look_the_same_are_still_two(stub, tmp_path):
 
 def test_scripts_name_series_with_their_folders(stub, tmp_path):
     extract(stub, tmp_path)
-    script = next(s for s in stub.model.scripts if 'Usages' in s)
+    script = next(s for s in stub.model.scripts if 'find_owner' in s)
     assert 'path_of(group)' in script and 'folder.Parent' in script
 
 
@@ -1178,7 +1240,10 @@ def test_a_runoff_model_a_generation_model_uses_is_not_called_replaced(scenario,
     (['missing', 'Base', 0], ['input set Base', 'which Dry inherits from', "file can't be found"]),
     (['snapshot', '', 0], ['snapshot']),
     (['operations', '', 0], ['operations']),
-    (['plugin', 'Example.Plugin', 0], ['Example.Plugin'])])
+    (['plugin', 'Example.Plugin', 0], ['Example.Plugin', 'remove', 'without that plugin']),
+    (['catchment', 'Upper', 'Example.Model'], ['catchment Upper', 'Example.Model', 'flow', 'remove']),
+    (['link', 'Reach 1', 'Example.Model'], ['link Reach 1', 'Example.Model', 'plugin', 'remove']),
+    (['groundwater', 'Reach 1', 'Some.LinkFlux'], ['link Reach 1', 'groundwater', 'Some.LinkFlux', 'flow', 'remove'])])
 def test_changes_source_makes_when_a_run_starts_stop_the_export(stub, tmp_path, change, words):
     stub.input_sets = ['Base', 'Dry']; stub.selected = 'Dry'; stub.start_changes = [change]
     with pytest.raises(BundleError) as e:
@@ -1200,7 +1265,8 @@ def test_a_data_source_that_is_reloaded_for_a_run_stops_the_export_of_an_open_pr
     stub.input_sets = [DEFAULT, 'Dry']; stub.reloads = ['Dry']
     extract(stub, tmp_path)                      # Source doesn't use that item here
     stub.reloads = [DEFAULT]
-    with pytest.raises(BundleError, match='rain.*Reload it in Source.*turn off Reload on Run.*close Source.*project file') as e:
+    with pytest.raises(BundleError, match='rain.*Reload it in Source.*turn off Reload on Run.*save the project, '
+                                          'close Source.*project file') as e:
         extract(stub, tmp_path)
     assert 'csv' not in str(e.value)             # nor where its file is
     assert stub.events == []
@@ -1226,6 +1292,13 @@ def test_only_exported_data_sources_that_reload_are_reloaded(stub, tmp_path, cap
     assert stub.events == []
 
 
+@pytest.mark.parametrize('export', [extract, _reload])
+def test_a_data_source_source_does_not_reload_is_left_alone(stub, tmp_path, export):
+    stub.reloads = [DEFAULT]; stub.only_flagged = True          # Veneer still says it is set to reload
+    export(stub, tmp_path)
+    assert stub.events == [] and (tmp_path/'input_series.json').exists()
+
+
 def test_the_summary_is_read_again_after_a_reload(stub, tmp_path):
     stub.reloads = [DEFAULT]
     listed = stub.data_sources
@@ -1245,6 +1318,7 @@ def test_series_matched_by_position_to_another_name_give_a_warning(stub, tmp_pat
         _reload(stub, tmp_path)
     record, = [r for r in caplog.records if r.name == 'veneer.bundle']
     assert record.levelname == 'WARNING' and 'rain' in record.getMessage() and '2 ' in record.getMessage()
+    assert 'If ' in record.getMessage() and 'check' in record.getMessage()
 
 
 @pytest.mark.parametrize('answer, words', [
@@ -1270,52 +1344,114 @@ def test_changes_in_memory_are_allowed_only_on_request(stub, tmp_path):
         write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert stub.events == [] and not list(tmp_path.iterdir())
     write_bundle(stub, tmp_path/'m.zip', 'Mini', allow_changes_in_memory=True)
-    assert stub.events == ['reload 0']
+    assert stub.events == ['reload 0', 'reset assurance rules']
 
 
-def _run_reload(monkeypatch, tmp_path, error=None, exists=True, flags=(True,), names=('rain',), period=(1, 9),
-                kind='FileCentralDataSource'):
+def _run_reload(monkeypatch, error=None, exists=True, flags=(True,), used=(True,), before=('rain',), names=('rain',),
+                period=(1, 9), kind='FileCentralDataSource', interfaces=('IReloadOnRunDataSource',), match='ByPosition'):
     """Runs the script on a data source with a series for each flag. Returns its answer, and the reloads."""
-    def series(name):
-        return SourceObject(TimeSeries=SourceObject(name=name, Start=period[0], EffectiveEnd=period[1]))
-    data = [SourceObject(DataInformation=SourceObject(ReloadOnRun=f), Data=series('rain')) for f in flags]
-    info = SourceObject('Some.' + kind, FullFilePath='D:\\secret\\x.csv')
+    def series(name, start=1, end=9):
+        return SourceObject(TimeSeries=SourceObject(name=name, Start=start, EffectiveEnd=end))
+    data = [SourceObject(DataInformation=SourceObject(ReloadOnRun=f), Data=series(n)) for f, n in zip(flags, before)]
+    info = SourceObject('Some.' + kind, interfaces=interfaces, FullFilePath='D:\\secret\\x.csv')
     item = SourceObject(DataSource=SourceObject(Data=data, SourceInformation=info))
+    details = [SourceObject(AssociatedData=[d], Usages=['a use'] if u else []) for d, u in zip(data, used)]
     calls = []
 
     def reload(*args):
         calls.append(args + (info.ProjectPath,))
         if error:
             raise error
-        for d, name in zip(data, names):
-            d.Data = series(name)
-    input_set = SourceObject(Name='Dry')
-    group = SourceObject(GetInputSetItem=lambda s: item if s is input_set else None, Reload=reload)
+        periods = period if isinstance(period, list) else [period] * len(data)
+        for d, name, flag, dates in zip(data, names, flags, periods):
+            if flag:
+                d.Data = series(name, *dates)
+    input_set = SourceObject(Name='Dry', ParentInputSet=None)
+    group = SourceObject(Name='rain', GetInputSetItem=lambda s: item if s is input_set else None, Reload=reload,
+                         InputSetItems=[item], DataDetails=details, DataDetailsMatchMethod=match)
     scenario = SourceObject(
         RiverSystemProject=SourceObject(FullFilename='D:\\models\\Mini.rsproj'),
         CurrentConfiguration=SourceObject(StartDate=1, EndDate=9),
-        Network=SourceObject(InputSets=[input_set], DataManager=SourceObject(DataGroups=[None, group])))
+        Network=SourceObject(InputSets=[input_set], DataManager=SourceObject(DataGroups=[group])))
     system = SourceObject(File=SourceObject(Exists=lambda path: exists),
                           Path=SourceObject(GetDirectoryName=lambda path: path.rpartition('\\')[0]))
     monkeypatch.setitem(sys.modules, 'System', SourceObject(IO=system))
     monkeypatch.setitem(sys.modules, 'System.IO', system)
     variables = {'scenario': scenario}
-    exec(veneer.bundle.RELOAD_SCRIPT % (repr('Dry'), 1), variables)
+    exec(veneer.bundle.USED_ITEMS_SCRIPT % repr('Dry'), variables)
+    top, ((name, used_item, ignored, reloads),) = variables['result']
+    assert (top, name, used_item, ignored) == ('Dry', 'rain', 0, [])
+    exec(veneer.bundle.RELOAD_SCRIPT % (repr('Dry'), 0), variables)
     assert calls in ([], [(scenario, input_set, True, None, 'D:\\models\\')])
+    assert reloads == (variables['result'] != ['unchanged', 0])
     return variables['result'], len(calls)
 
 
-def test_what_a_reload_finds(monkeypatch, tmp_path):
+def test_what_a_reload_finds(monkeypatch):
     def run(**options):
-        return _run_reload(monkeypatch, tmp_path, **options)
+        return _run_reload(monkeypatch, **options)
+    two = {'used': (True, True), 'before': ('rain', 'rain'), 'names': ('snow', 'snow')}
     assert run() == (['reloaded', 0], 1)
-    assert run(flags=(True, False), names=('snow', 'snow')) == (['reloaded', 1], 1)
+    assert run(flags=(True, False), **two) == (['reloaded', 1], 1)
     assert run(flags=(False,)) == (['unchanged', 0], 0)
     assert run(period=(0, 10)) == (['reloaded', 0], 1)
     assert run(period=(2, 9)) == run(period=(1, 8)) == (['period', 0], 1)
     assert run(error=Exception('D:\\secret'), exists=False) == (['missing', 0], 1)
     assert run(error=Exception('D:\\secret')) == (['unreadable', 0], 1)
     assert run(kind='ScenarioCentralDataSource') == (['other', 0], 0)
+
+
+@pytest.mark.parametrize('flags, answer', [
+    ((True, True), ['period', 0]), ((True, False), ['period', 0]), ((False, True), ['unchanged', 0])])
+def test_only_series_in_use_need_reloading(monkeypatch, flags, answer):
+    # The second series isn't used. Source reloads the file only if one in use is set to reload
+    options = {'flags': flags, 'used': (True, False), 'before': ('rain', 'x'), 'names': ('rain', 'y')}
+    assert _run_reload(monkeypatch, period=(1, 8), **options)[0] == answer
+    if flags[0]:
+        assert _run_reload(monkeypatch, **options)[0] == ['reloaded', 0]
+
+
+def test_the_period_of_a_series_that_is_not_in_use_does_not_matter(monkeypatch):
+    options = {'flags': (True, True), 'used': (True, False), 'before': ('rain', 'x'), 'names': ('rain', 'x')}
+    assert _run_reload(monkeypatch, period=[(1, 9), (5, 6)], **options) == (['reloaded', 0], 1)
+
+
+def test_kinds_of_data_source_that_source_never_reloads(monkeypatch):
+    assert _run_reload(monkeypatch, kind='GeneratedCentralDataSource', interfaces=('ICentralDataSource',)) == (
+        ['unchanged', 0], 0)
+
+
+@pytest.mark.parametrize('before, name, match, renamed', [
+    ('a_b_c_d_e_f', 'a.b,c@d>e\\f', 'ByPosition', 0), ('a.b', ' a_b ', 'ByPosition', 0),
+    ('rain', 'snow', 'ByPosition', 1), ('rain', 'snow', 'ByName', 0)])
+def test_names_are_compared_as_source_writes_them(monkeypatch, before, name, match, renamed):
+    assert _run_reload(monkeypatch, before=(before,), names=(name,), match=match) == (['reloaded', renamed], 1)
+
+
+def _used_items(chain, items, current):
+    """What the script finds, for a chain of input sets from the topmost down and the sets of each item."""
+    sets, parent = {}, None
+    for name in chain:
+        parent = sets[name] = SourceObject(Name=name, ParentInputSet=parent)
+    top = sets[chain[0]]
+    info = SourceObject('Some.FileCentralDataSource')
+    items = [SourceObject(InputSets=[sets[n] for n in names], DataSource=SourceObject(SourceInformation=info, Data=[]))
+             for names in items]
+    group = SourceObject(Name='rain', InputSetItems=items, DataDetails=[],
+                         GetInputSetItem=lambda s: next((i for i in items if top in i.InputSets), None))
+    variables = {'scenario': SourceObject(Network=SourceObject(
+        InputSets=list(sets.values()), DataManager=SourceObject(DataGroups=[group])))}
+    exec(veneer.bundle.USED_ITEMS_SCRIPT % repr(current), variables)
+    return variables['result']
+
+
+def test_data_that_a_run_ignores_is_found():
+    chain = ['Base', 'Mid', 'Low']
+    assert _used_items(chain, [['Base']], 'Low') == ['Base', [['rain', 0, [], False]]]
+    assert _used_items(chain, [['Low'], ['Base']], 'Low') == ['Base', [['rain', 1, ['Low'], False]]]
+    assert _used_items(chain, [['Base', 'Low'], ['Mid']], 'Low') == ['Base', [['rain', 0, ['Mid'], False]]]
+    assert _used_items(chain, [['Base'], ['Low']], 'Mid') == ['Base', [['rain', 0, [], False]]]
+    assert _used_items(chain, [['Low']], 'Low') == ['Base', [['rain', -1, ['Low'], False]]]
 
 
 class Configuration(SourceObject):
@@ -1330,7 +1466,7 @@ class Configuration(SourceObject):
 MISSING = Exception('Reload on Run is set on a parameter set for this file: C:\\secret\\x.txt, but the file does not exist')
 
 
-def _start_changes(sets, current, plugins=(), snapshot=False, operations=False):
+def _start_changes(sets, current, plugins=(), snapshot=False, operations=False, catchments=(), links=()):
     """
     What the script finds, for input sets given as
     name -> (lines or exception, file?, parent, whether the changes are linked to the parent's)
@@ -1348,9 +1484,10 @@ def _start_changes(sets, current, plugins=(), snapshot=False, operations=False):
     recorder = SourceObject('RiverSystem.Utils.RecorderPlugin', interfaces=['IPluginAfterStep`1'])
     scenario = SourceObject(
         AllPluginDataModels=[manager, recorder] + list(plugins),
-        Network=SourceObject(InputSets=list(objects.values())),
-        OperationsMaster=SourceObject(OperationsEnabled=operations),
-        CurrentConfiguration=SourceObject(SnapshotRunningConfiguration=SourceObject(UseSnapshotEnabled=snapshot)))
+        Network=SourceObject(InputSets=list(objects.values()), Catchments=list(catchments), Links=list(links)),
+        OperationsMaster=None if operations is None else SourceObject(OperationsEnabled=operations),
+        CurrentConfiguration=SourceObject(SnapshotRunningConfiguration=None if snapshot is None else SourceObject(
+            UseSnapshotEnabled=snapshot)))
     variables = {'scenario': scenario}
     exec(veneer.bundle.START_CHANGES_SCRIPT % repr(current), variables)
     return variables['result']
@@ -1381,8 +1518,28 @@ def test_other_changes_at_the_start_of_a_run_are_found():
     sets = {'Dry': ([], False, None, False)}
     assert _start_changes(sets, 'Dry', snapshot=True) == [['snapshot', '', 0]]
     assert _start_changes(sets, 'Dry', operations=True) == [['operations', '', 0]]
+    assert _start_changes(sets, 'Dry', snapshot=None, operations=None) == []
     plugins = [SourceObject('Example.' + n, interfaces=[n]) for n in ('IPluginRunStart`1', 'IPluginFinalise`1')]
     assert _start_changes(sets, 'Dry', plugins=plugins) == [['plugin', 'Example.IPluginRunStart`1', 0]]
+
+
+def test_models_in_catchments_and_links_are_found():
+    model = SourceObject('Example.Model')
+    catchments = [SourceObject(DisplayName='Lower', CatchmentModels=None),
+                  SourceObject(DisplayName='Upper', CatchmentModels=[model, model])]
+    links = [SourceObject(DisplayName='Reach 1', PluginDataModels=[model],
+                          GroundWaterModels=[SourceObject('RiverSystem.GWSWLink.LinkGWFluxModel')]),
+             SourceObject(DisplayName='Reach 2', PluginDataModels=[], GroundWaterModels=[])]
+    assert _start_changes({'Dry': ([], False, None, False)}, 'Dry', catchments=catchments, links=links) == [
+        ['catchment', 'Upper', 'Example.Model'], ['catchment', 'Upper', 'Example.Model'],
+        ['link', 'Reach 1', 'Example.Model'], ['groundwater', 'Reach 1', 'RiverSystem.GWSWLink.LinkGWFluxModel']]
+
+
+def test_elements_with_the_same_kind_of_model_are_listed_together(stub, tmp_path):
+    stub.start_changes = [['catchment', c, 'Example.Model'] for c in ('Upper', 'Lower')] + [
+        ['groundwater', 'Reach 1', 'Example.Flux'], ['plugin', 'Example.Plugin', 0]]
+    with pytest.raises(BundleError, match='catchments Upper, Lower .*Example.Model.*link Reach 1.*Example.Flux'):
+        extract(stub, tmp_path)
 
 
 # --- Analysis type
@@ -1408,7 +1565,7 @@ def test_results_need_a_single_run(stub, tmp_path):
     stub.analysis = ('RiverSystem.Other.WarmupConfiguration', 'Run with warm up')
     with pytest.raises(BundleError, match='Run with warm up'):
         write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
-    assert 'run' not in stub.events and not list(tmp_path.iterdir())
+    assert stub.events == [] and not list(tmp_path.iterdir())
 
 
 # --- The zip
@@ -1483,14 +1640,14 @@ def test_a_failure_while_zipping_leaves_nothing(stub, tmp_path, monkeypatch):
     (tmp_path/'m.zip').write_bytes(b'old')
     monkeypatch.setattr(zipfile.ZipFile, 'write', disk_full)
     with pytest.raises(BundleError, match='disk full'):
-        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+        veneer.bundle.write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert [p.name for p in tmp_path.iterdir()] == ['m.zip'] and (tmp_path/'m.zip').read_bytes() == b'old'
 
 
 def test_the_temporary_folder_is_removed(stub, tmp_path, temp_folders):
     write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert not list(temp_folders.iterdir())
-    stub.fail('tabulate_inputs')
+    stub.events.clear(); stub.fail('tabulate_inputs')
     with pytest.raises(BundleError):
         write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert not list(temp_folders.iterdir())
@@ -1531,10 +1688,12 @@ def test_link_missing_from_results_or_sharing_a_node_name_fails(stub, tmp_path):
         {'id': '/network/link/1', 'type': 'Feature', 'geometry': None,
          'properties': {'name': 'link 2', 'feature_type': 'link'}})
     check('link 2')
+    stub.events.clear()
     stub.network_json['features'].pop()
     stub.add_node('link #1', '/resources/ConfluenceNodeModel')      # one name, as Veneer writes it
     stub.results[1] = ('link #1',) + stub.results[1][1:]
     check('same name as link 1')
+    assert stub.events == []
 
 
 @pytest.mark.parametrize('results', [None, [('link 1', 'Other', [1.0, 2.0, 3.0])]])
@@ -1568,6 +1727,7 @@ def test_results_need_a_daily_model(stub, tmp_path):
     stub.timestep_seconds = 3600.0
     with pytest.raises(BundleError, match='daily'):
         write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    assert stub.events == []
 
 
 def test_a_failed_run_fails(stub, tmp_path):
@@ -1579,9 +1739,9 @@ def test_a_failed_run_fails(stub, tmp_path):
 def test_saved_recorder_sets_are_cleared_before_the_run(stub, tmp_path):
     write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
     record = ('record', [{'RecordingElement': 'Downstream Flow Volume'}], [{}])
-    assert set(map(str, stub.events[:-1])) == {
+    assert stub.events[0] == 'reset assurance rules' and stub.events[-1] == 'run'
+    assert set(map(str, stub.events[1:-1])) == {
         'clear recorder sets', 'stop saving results', 'drop runs', str(record)}
-    assert stub.events[-1] == 'run'
     assert stub.events.index('clear recorder sets') < stub.events.index(record)
 
 
@@ -1592,9 +1752,16 @@ def test_results_that_would_still_be_saved_by_source_stop_the_run(stub, tmp_path
     assert 'run' not in stub.events
 
 
+def test_private_text_in_a_project_to_be_run_is_found_before_it_is_changed(stub, tmp_path):
+    stub.move_source('rain', 'C_Users_someone_rain_csv')
+    with pytest.raises(BundleError, match='private text'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True)
+    assert stub.events == []
+
+
 def test_an_open_project_is_not_run_without_results(stub, tmp_path):
     write_bundle(stub, tmp_path/'m.zip', 'Mini')
-    assert stub.events == []
+    assert stub.events == ['reset assurance rules']
 
 
 # --- Private text
@@ -1730,7 +1897,7 @@ def test_command_reloads_data_only_in_a_project_it_opened(stub, started, tmp_pat
     assert main(['--port', '9950', '--out', str(tmp_path/'m.zip')]) == 1
     assert 'Reload on Run' in capsys.readouterr().err and stub.events == []
     assert main(_project_args(tmp_path)) == 0
-    assert stub.events == ['reload 0']
+    assert stub.events == ['reload 0', 'reset assurance rules']
     assert 'Reloaded' in caplog.text             # shown to whoever runs the command
 
 

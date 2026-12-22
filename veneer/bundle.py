@@ -227,37 +227,67 @@ for f, function in enumerate(network.FunctionManager.Functions):
         result.append(describe('function', usage, function.FullName, True, str(f)))
 '''
 
-# Lists the name of each data source, with the position of the item (the set of time series) it
-# gives an input set, or -1 for none. An item needn't be for that input set: if none is, Source
-# uses one for its nearest ancestor that has one.
-USED_ITEMS_SCRIPT = '''
+# Defines reloading(group, item): the series of a data source's item that a run needs reloaded,
+# which are those both in use and set to reload. A run reloads the item only if there are any, and
+# only a source of a kind that can reload. What replaced models leave behind counts as use.
+RELOADING_SCRIPT = '''
+def reloading(group, item):
+    info = item.DataSource.SourceInformation
+    if info is None or 'IReloadOnRunDataSource' not in [i.Name for i in info.GetType().GetInterfaces()]:
+        return []
+    used = [d for detail in group.DataDetails if len(detail.Usages) > 0 for d in detail.AssociatedData]
+    return [d for d in item.DataSource.Data if any(d is u for u in used)
+            and d.DataInformation is not None and d.DataInformation.ReloadOnRun]
+'''
+
+# Says what a run takes from each data source, as [topmost input set, [[name, position of the item
+# (the set of time series) used, or -1 for none, input sets whose own item is ignored, whether a run
+# reloads it], ...]]
+#
+# Source uses only the item for the topmost input set that the given one inherits from. An item for
+# the given set, or for one between, is ignored.
+USED_ITEMS_SCRIPT = RELOADING_SCRIPT + '''
 network = scenario.Network
-input_set = [s for s in network.InputSets if s.Name == %s][0]
-result = []
+input_set = top = [s for s in network.InputSets if s.Name == %s][0]
+below = []
+while top.ParentInputSet is not None:
+    below.append(top)
+    top = top.ParentInputSet
+rows = []
 for group in network.DataManager.DataGroups:
+    items = list(group.InputSetItems)
     used = group.GetInputSetItem(input_set)
-    result.append([group.Name, ([i for i, item in enumerate(group.InputSetItems) if item is used] + [-1])[0]])
+    ignored = [s.Name for s in below if any(s in item.InputSets for item in items if item is not used)]
+    rows.append([group.Name, ([i for i, item in enumerate(items) if item is used] + [-1])[0], ignored,
+                 used is not None and len(reloading(group, used)) > 0])
+result = [top.Name, rows]
 '''
 
 # Reloads one data source as the start of a run does, by its position. The result is one of
-#   ['reloaded', how many of its series now have another name in the file]
-#   ['unchanged', 0]: none of its series is set to reload
+#   ['reloaded', how many of the series in use now have another name in the file]
+#   ['unchanged', 0]: a run doesn't reload it
 #   ['missing', 0], ['unreadable', 0]: a run would fail, as the file isn't there or can't be used
-#   ['period', 0]: a run would fail, as the series no longer cover it
+#   ['period', 0]: a run would fail, as the series in use no longer cover it
 #   ['other', 0]: the series come from another scenario, not a file
 #
 # A run first tells each source where the project is, for relative paths. Until then Source
 # can't reload it. Errors aren't returned, as they hold the file's path.
-RELOAD_SCRIPT = '''
+RELOAD_SCRIPT = RELOADING_SCRIPT + '''
 from System.IO import File, Path
 input_set = [s for s in scenario.Network.InputSets if s.Name == %s][0]
 group = scenario.Network.DataManager.DataGroups[%d]
-source = group.GetInputSetItem(input_set).DataSource
-info = source.SourceInformation
+item = group.GetInputSetItem(input_set)
+info = item.DataSource.SourceInformation
 config = scenario.CurrentConfiguration
 
+def as_named(name):
+    # As Source writes a name from a file (DataManager.RestrictName)
+    for character in '.,@>\\\\':
+        name = name.replace(character, '_')
+    return name.strip()
+
 def reload():
-    series = [d for d in source.Data if d.DataInformation is not None and d.DataInformation.ReloadOnRun]
+    series = reloading(group, item)
     if not series:
         return ['unchanged', 0]
     if not info.GetType().FullName.endswith('.FileCentralDataSource'):
@@ -275,17 +305,21 @@ def reload():
     # As Source checks it: a monthly series ends at the end of its last month
     if any(d.Data.TimeSeries.Start > config.StartDate or d.Data.TimeSeries.EffectiveEnd < config.EndDate for d in series):
         return ['period', 0]
-    return ['reloaded', len([d for d, name in zip(series, before) if d.Data.TimeSeries.name != name])]
+    if str(group.DataDetailsMatchMethod) == 'ByName':
+        return ['reloaded', 0]
+    return ['reloaded', len([d for d, name in zip(series, before) if as_named(d.Data.TimeSeries.name) != as_named(name)])]
 
 result = reload()
 '''
 
 # Lists what Source changes in the model when a run starts, which the saved values don't show, as
-# [kind, name, count of changes]. The kinds are
+# [kind, name, count of changes or type of model]. The kinds are
 #   typed, file: changes in the input set, or one it inherits from, typed in or read from a file
 #   missing, unreadable: that input set's file isn't there, or its changes can't be read
 #   snapshot, operations: the run starts from a saved state, or uses operations data
 #   plugin: a plugin acts during a run, on what can't be told
+#   catchment, link, groundwater: a catchment has a model of its own, or a link has one from a
+#     plugin or for groundwater. These act in each time step, and no table states them
 #
 # GetInstructions gives the lines a run applies. Lines starting with // are comments. The changes
 # of the parent input set count even if they aren't linked to this set's: Source 6.10 then leaves
@@ -331,10 +365,22 @@ entries = [entry for m in models
            for entry in m.ParameterSets]
 look_in_set(input_set)
 
-if scenario.CurrentConfiguration.SnapshotRunningConfiguration.UseSnapshotEnabled:
+snapshots = scenario.CurrentConfiguration.SnapshotRunningConfiguration
+if snapshots is not None and snapshots.UseSnapshotEnabled:
     result.append(['snapshot', '', 0])
-if scenario.OperationsMaster.OperationsEnabled:
+operations = scenario.OperationsMaster
+if operations is not None and operations.OperationsEnabled:
     result.append(['operations', '', 0])
+
+def add_models(kind, element, models):
+    for model in models or []:
+        result.append([kind, element.DisplayName, model.GetType().FullName])
+
+for c in scenario.Network.Catchments:
+    add_models('catchment', c, c.CatchmentModels)
+for link in scenario.Network.Links:
+    add_models('link', link, link.PluginDataModels)
+    add_models('groundwater', link, link.GroundWaterModels)
 
 # The part of Source itself that acts during a run. Apart from the input sets' changes, seen
 # above, it only records or reports, or takes or uses snapshots
@@ -441,7 +487,7 @@ class BundleExtractor(SourceExtractor):
         self.data_sources = _query('data_sources', self.v.data_sources)
         self.input_set = self._current_input_set()
         self._check_start_changes()
-        self.used_items = self._used_items()
+        self._find_used_items()
 
         self._extract_run_configuration()
         self._extract_structure()
@@ -450,8 +496,17 @@ class BundleExtractor(SourceExtractor):
         links = self._extract_routing_configuration()
         self._check_uses({'runoff': runoff, 'routing': links, 'link': links})
         # Only now are the exported series known. The tables above hold their names, not their values
-        self._reload_data_sources(set(runoff['time series'].values()))
-        self._extract_input_series(set(runoff['time series'].values()))
+        paths = set(runoff['time series'].values())
+        self._warn_of_ignored_data(paths)
+        self._reload_data_sources(paths)
+        self._extract_input_series(paths)
+
+    def reset_assurance_rules(self):
+        '''
+        Have Source set up its assurance rules again, as the start of a run does. This is a change to
+        the open project, so call it only once nothing more can stop the export.
+        '''
+        _query('ResetAssuranceManager', self.v.model._safe_run, 'scenario.Network.ResetAssuranceManager()')
 
     def write_csv(self, fn, df):
         # Without the time in the compressed file, so an unchanged project gives the same files
@@ -479,9 +534,13 @@ class BundleExtractor(SourceExtractor):
 
         problems = []
         plugins = []
+        elements = {}
         for kind, name, count in model.simplify_response(response) or []:
             if kind == 'plugin':
                 plugins.append(name)
+                continue
+            if kind in ('catchment', 'link', 'groundwater'):
+                elements.setdefault((kind, count), []).append(name)
                 continue
             changes = '%d change%s' % (count, '' if count == 1 else 's')
             where = 'input set %s' % name
@@ -502,6 +561,17 @@ class BundleExtractor(SourceExtractor):
                 'operations': 'the scenario is set up for river operations, which can replace inputs. Turn that '
                               'off in Source',
             }[kind])
+        for (kind, model_type), names in elements.items():
+            names = _without_repeats(names)
+            problems.append({
+                'catchment': 'catchment%s %s ha%s a catchment model (%s), which runs in every time step and can '
+                             'change the flow from the catchment',
+                'link': 'link%s %s ha%s a model from a plugin (%s), which can change the link during a run',
+                'groundwater': 'link%s %s ha%s a groundwater model (%s), which moves water between the link and the '
+                               'groundwater and so changes the flow in the link',
+            }[kind] % ('s' if len(names) > 1 else '', ', '.join(names), 've' if len(names) > 1 else 's', model_type)
+                + '. The export can\'t include it. If the model isn\'t needed, remove it and save the project under a '
+                  'new name')
         if problems:
             raise BundleError('Source would change the model when a run starts, so the exported values might not be '
                               'the ones a run uses: %s' % '; '.join(problems))
@@ -511,31 +581,45 @@ class BundleExtractor(SourceExtractor):
         '''Refuse a project with plugin models, given by name, that act during a run in unknown ways.'''
         if names:
             message = ('The export can\'t tell what these plugin models change during a run, so the exported values '
-                       'might not be the ones a run uses: %s' % ', '.join(names))
+                       'might not be the ones a run uses: %s. If they aren\'t needed, remove them from the project, or '
+                       'open the project in a Source without that plugin' % ', '.join(names))
             raise BundleError(message)           # to only warn: logger.warning(message)
+
+    def _sources_of(self, paths):
+        '''The positions of the data sources of the series at these paths.'''
+        ids = {DATA_SOURCE_PREFIX + self._split_path(path)[0] for path in paths}
+        return [position for position, source in enumerate(self.data_sources) if source['id'] in ids]
+
+    def _warn_of_ignored_data(self, paths):
+        for position in self._sources_of(paths):
+            ignored = self.ignored_sets[position]
+            if ignored and self.used_items[position] >= 0:
+                logger.warning('Data source %s has data for input set%s %s, which Source ignores in a run. The export, '
+                               'like a run, uses the data for %s, the topmost input set that %s inherits from',
+                               self.data_sources[position]['Name'], 's' if len(ignored) > 1 else '',
+                               ', '.join(ignored), self.top_input_set, self.input_set)
 
     def _reload_data_sources(self, paths):
         '''
         Give the data sources of the series at these paths the values a run would, by reloading
         those that Source reloads when a run starts. Refuse if changes in memory aren't allowed.
         '''
-        ids = {DATA_SOURCE_PREFIX + self._split_path(path)[0] for path in paths}
-        # Veneer says whether any series of an item reloads
-        reloading = [(position, source['Name']) for position, (source, used)
-                     in enumerate(zip(self.data_sources, self.used_items))
-                     if source['id'] in ids and used >= 0 and source['Items'][used].get('ReloadOnRun', True)]
+        # Veneer's ReloadOnRun also counts series, and kinds of source, that a run doesn't reload
+        reloading = [(position, self.data_sources[position]['Name']) for position in self._sources_of(paths)
+                     if self.reloaded_for_run[position]]
         if not reloading:
             return
         if not self.allow_changes_in_memory:
             raise BundleError(
                 'Source reloads these data sources from their files when a run starts, so the exported values might '
-                'not be the ones a run uses: %s. Reload it in Source and turn off Reload on Run for it, or close Source '
-                'and export the project file instead' % ', '.join(name for _, name in reloading))
+                'not be the ones a run uses: %s. Reload it in Source and turn off Reload on Run for it, or save the '
+                'project, close Source and export the project file instead. Saving keeps your own changes: the export '
+                'hasn\'t made any' % ', '.join(name for _, name in reloading))
         for position, name in reloading:
             self._reload_data_source(position, name)
         # What Veneer said of them, such as their periods, may have changed
         self.data_sources = _query('data_sources', self.v.data_sources)
-        self.used_items = self._used_items()
+        self._find_used_items()
 
     def _reload_data_source(self, position, name):
         model = self.v.model
@@ -552,19 +636,25 @@ class BundleExtractor(SourceExtractor):
                 'other': 'its series are not from a file, which the export can\'t follow',
             }.get(outcome, 'Source gave an unexpected answer (%s)' % outcome)))
         if renamed:
-            logger.warning('Reloaded data source %s from its file, as a run does. The file now has %d series under '
-                           'another name, matched by position: check that they are the right ones', name, renamed)
+            logger.warning('Reloaded data source %s from its file, as a run does. Source matched its series by position, '
+                           'and %d of those in use have a different name in the file from before. If the columns of the '
+                           'file may have changed, check that these are the right ones', name, renamed)
         else:
             logger.info('Reloaded data source %s from its file, as a run does', name)
 
-    def _used_items(self):
-        '''The position of the item of each data source that Source uses, or -1.'''
+    def _find_used_items(self):
+        '''
+        Ask Source what a run takes from each data source. Sets top_input_set, whose data are used,
+        and lists with a value for each data source: used_items (the position of the item used, or
+        -1), ignored_sets (names of input sets whose data are ignored) and reloaded_for_run.
+        '''
         model = self.v.model
         script = model._init_script() + USED_ITEMS_SCRIPT % _unicode_literal(self.input_set)
-        used = model.simplify_response(_query('items of data sources', model._safe_run, script)['Response']) or []
-        if [name for name, _ in used] != [source['Name'] for source in self.data_sources]:
+        self.top_input_set, rows = model.simplify_response(
+            _query('items of data sources', model._safe_run, script)['Response'])
+        if [row[0] for row in rows or []] != [source['Name'] for source in self.data_sources]:
             raise BundleError('Source and Veneer list different data sources')
-        return [position for _, position in used]
+        self.used_items, self.ignored_sets, self.reloaded_for_run = [[row[i] for row in rows or []] for i in (1, 2, 3)]
 
     def _extract_run_configuration(self):
         def get(expression):
@@ -676,7 +766,6 @@ class BundleExtractor(SourceExtractor):
         if len(sources) != 1:
             raise BundleError('Expected one constituent source, but the project has %d: %s' % (
                 len(sources), ', '.join(sources)))
-        _query('ResetAssuranceManager', self.v.model._safe_run, 'scenario.Network.ResetAssuranceManager()')
 
         self.write_json('constituents', constituents)
         self.write_json('fus', _without_repeats(fus))
@@ -825,6 +914,11 @@ class BundleExtractor(SourceExtractor):
 
     def _series_summary(self, path, group, item):
         '''Veneer's summary of a series, and the name of an input set it gives that series for.'''
+        if any(self.used_items[position] < 0 for position in self._sources_of([path])):
+            inherited = '' if self.top_input_set == self.input_set else \
+                ', the topmost one that %s inherits from and the only one whose data Source uses' % self.input_set
+            raise BundleError('%s: data source %s has no data for input set %s%s' % (
+                path, group, self.top_input_set, inherited))
         matches = [
             (detail['TimeSeries'], input_set)
             for source, used in zip(self.data_sources, self.used_items)
@@ -847,12 +941,10 @@ class BundleExtractor(SourceExtractor):
                 if sum(_veneer_url_safe_id_string(n) in others for others in names) == 1]
         return [self.input_set] if self.input_set in only else only[:1]
 
-    def extract_flow_results(self):
+    def check_results_possible(self):
         '''
-        Run the model as the project is set to, and write the daily flow of each link.
-
-        Call after extract_source_config, as a run changes the scalar inputs. Clears the runs held by
-        Source, and changes what it records and saves.
+        Refuse a project whose results can't be exported, before anything is changed or run. Returns
+        the names of the links. Call after extract_source_config.
         '''
         if self.analysis_type != SINGLE_RUN:
             raise BundleError('Results can only be exported for a single run, but the project is set to run as %s' %
@@ -860,7 +952,16 @@ class BundleExtractor(SourceExtractor):
         if self.run_config['timestep_seconds'] != 86400:
             raise BundleError('Results can only be exported for a daily model, but the time step is %s' %
                               self.run_config['time_step'])
-        links = self._result_links()
+        return self._result_links()
+
+    def extract_flow_results(self):
+        '''
+        Run the model as the project is set to, and write the daily flow of each link.
+
+        Call after extract_source_config, as a run changes the scalar inputs. Clears the runs held by
+        Source, and changes what it records and saves.
+        '''
+        links = self.check_results_possible()
         recorder = next(r for group in self._get_recorder_batches() for r in group if r['label'] == FLOW_LABEL)
 
         model = self.v.model
@@ -1036,11 +1137,33 @@ def _sha256(contents):
     return digest.hexdigest()
 
 
+def _checked_contents(folder, model_name, status):
+    '''The files in the folder, by name in the bundle, and the manifest. Refuses private text in any of them.'''
+    contents = {p.relative_to(folder).as_posix(): p for p in Path(folder).rglob('*') if p.is_file()}
+    manifest = json.dumps({
+        'schema_version': BUNDLE_SCHEMA_VERSION,
+        'model_name': model_name,
+        'source_version': str(status['SourceVersion']),
+        'veneer_version': str(status.get('Version', 'unknown')),
+        'extractor_version': 'veneer-py ' + veneer.__version__,
+        'exported_at': datetime.now(timezone.utc).isoformat(),
+        'sha256': _sha256(contents),
+        'files': sorted(contents),
+    }, indent=2)
+
+    patterns = _private_patterns(status)
+    _check_private_text(MANIFEST, manifest.encode('utf-8'), patterns)
+    for name in sorted(contents):
+        _check_private_text(name, contents[name].read_bytes(), patterns)
+    return contents, manifest
+
+
 def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_memory=False):
     '''
     Export the project open in Source, through the Veneer client v, to a zip file.
 
-    Source's assurance rules are switched off in the open project. with_results adds the daily flow
+    Once nothing more can stop the export, Source's assurance rules are set up again in the open
+    project, as the start of a run does. Their settings stay as they are. with_results adds the daily flow
     of each link. That runs the model, clears the runs held by Source and changes what it
     records and saves, so use it on a project opened for the purpose.
 
@@ -1063,24 +1186,13 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
         extractor = BundleExtractor(v, folder, allow_changes_in_memory=allow_changes_in_memory)
         extractor.extract_source_config()
         if with_results:
+            extractor.check_results_possible()
+        contents, manifest = _checked_contents(folder, model_name, status)
+
+        extractor.reset_assurance_rules()
+        if with_results:
             extractor.extract_flow_results()
-
-        contents = {p.relative_to(folder).as_posix(): p for p in Path(folder).rglob('*') if p.is_file()}
-        manifest = json.dumps({
-            'schema_version': BUNDLE_SCHEMA_VERSION,
-            'model_name': model_name,
-            'source_version': str(status['SourceVersion']),
-            'veneer_version': str(status.get('Version', 'unknown')),
-            'extractor_version': 'veneer-py ' + veneer.__version__,
-            'exported_at': datetime.now(timezone.utc).isoformat(),
-            'sha256': _sha256(contents),
-            'files': sorted(contents),
-        }, indent=2)
-
-        patterns = _private_patterns(status)
-        _check_private_text(MANIFEST, manifest.encode('utf-8'), patterns)
-        for name in sorted(contents):
-            _check_private_text(name, contents[name].read_bytes(), patterns)
+            contents, manifest = _checked_contents(folder, model_name, status)
 
         try:
             with zipfile.ZipFile(str(part), 'w', zipfile.ZIP_DEFLATED) as z:
