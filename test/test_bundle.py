@@ -4,8 +4,10 @@ No Veneer is needed. The stub answers the individual property queries, and the t
 built from those answers by veneer-py's own tabulation code, so that how values are paired
 with model elements is tested too.
 '''
+import ast
 import gzip
 import json
+import re
 from datetime import datetime
 
 import pandas as pd
@@ -169,10 +171,18 @@ class StubModel:
         self.scripts.append(script)
         result = None
         if 'Usages' in script:
-            result = _response([
-                [' / '.join(r.names), prop, '%s/%s' % fed_by, fed_by not in self.stub.mismatched]
-                for r in self.stub.runoff + self.stub.links
-                for prop, series in r.series.items() for fed_by in series])
+            uses = []
+            for kind, rows in (('runoff', self.stub.runoff), ('routing', self.stub.links)):
+                for position, row in enumerate(rows):
+                    for prop, series in row.series.items():
+                        # A link's own properties are reached through its routing model
+                        on_link = prop.startswith('link.')
+                        uses += [['link' if on_link else kind, position, ' / '.join(row.names),
+                                  prop.split('.')[-1], '%s/%s' % fed_by, fed_by not in self.stub.mismatched]
+                                 for fed_by in series]
+            result = _response(uses)
+        elif 'InputSets' in script:
+            result = _response(self.stub.input_sets)
         return {'Exception': None, 'Response': result}
 
 
@@ -266,7 +276,8 @@ class StubVeneer:
 
     def data_source_item(self, source, name=None, input_set='__all__'):
         self.series_requests.append((source, name, input_set))
-        by_url = {_safe(self.folders.get(n, n)).replace('%2F', '%252F'): n for n in self.series}
+        by_url = {_safe(self.folders.get(n, n).replace('%', '%2525')).replace('%2F', '%252F'): n
+                  for n in self.series}
         series = {_safe(n): v for n, v in self.series[by_url[source]].items()}
         index = [datetime(2007, 1, d) for d in (1, 2, 3)]
         wanted = name.replace('%2525', '%').replace('%3F', '?')
@@ -369,6 +380,27 @@ def test_link_input_series_are_named_but_not_fetched(stub, tmp_path):
     assert stub.series_requests == [('rain', 'rain', DEFAULT)]
 
 
+@pytest.mark.parametrize('rows, prop, element, name', [
+    ('runoff', 'k', 'A / Forest', 'k'),
+    ('links', 'link.Flux', 'link 1', 'Flux'),
+    ('links', 'x', 'link 1', 'x')])
+def test_a_series_no_inputs_table_covers_stops_the_export(stub, tmp_path, rows, prop, element, name):
+    row = getattr(stub, rows)[0]
+    row.series = dict(row.series, **{prop: [(RAIN, 'rain')]})
+    with pytest.raises(BundleError, match='%s of %s.*rain/rain' % (name, element)):
+        extract(stub, tmp_path)
+
+
+def test_a_link_series_is_not_covered_by_another_links(stub, tmp_path):
+    # Two links of one name, whose routing types differ in the inputs veneer-py knows of
+    fed = {'link.RainFall': [(RAIN, 'rain')]}
+    stub.model.types['Straight'] = {'inputs': [], 'parameters': ['link.Length']}
+    stub.links.append(Row(('link 1',), 'Straight', series=fed))
+    stub.links[0].series = dict(fed)
+    with pytest.raises(BundleError, match='RainFall of link 1.*not listed'):
+        extract(stub, tmp_path)
+
+
 def test_each_series_is_fetched_once(stub, tmp_path):
     extract(stub, tmp_path)
     assert stub.series_requests == [('rain', 'rain', 'Default Input Set')]
@@ -391,6 +423,24 @@ def test_the_default_input_set_is_recorded_when_none_is_selected(stub, tmp_path)
     extract(stub, tmp_path)
     assert json.loads((tmp_path/'run_config.json').read_text())['input_set'] == 'Base'
     assert set(read(tmp_path, 'rr-inputs-M')['pet']) == {'/dataSources/rain/Base/rain'}
+
+
+@pytest.mark.parametrize('names', [['Dry', 'Dry'], ['Dry', 'Dry#']])
+def test_input_sets_veneer_cannot_tell_apart_stop_the_export(stub, tmp_path, names):
+    stub.input_sets = names; stub.selected = names[1]
+    with pytest.raises(BundleError, match='2 input sets.*Dry'):
+        extract(stub, tmp_path)
+
+
+def test_input_set_name_with_special_characters(stub, tmp_path):
+    name = 'Ann\'s "50%" wet/dry #2'
+    stub.input_sets = [DEFAULT, name]; stub.selected = name
+    extract(stub, tmp_path)
+    assert stub.series_requests == [('rain', 'rain', 'Ann\'s "50%2525" wet%25252Fdry 2')]
+    script = next(s for s in stub.model.scripts if 'Usages' in s)
+    assert ast.literal_eval(re.search(r's\.Name == (.*)\]\[0\]', script).group(1)) == name
+    assert set(read(tmp_path, 'rr-inputs-M')['pet']) == {'/dataSources/rain/%s/rain' % name}
+    assert json.loads((tmp_path/'run_config.json').read_text())['input_set'] == name
 
 
 def test_series_from_another_input_set_stop_the_export(stub, tmp_path):
@@ -418,6 +468,18 @@ def test_a_series_unlike_its_summary_stops_the_export(stub, tmp_path):
     stub.data_source_item = lambda *args, **kwargs: fetch(*args, **kwargs).iloc[:2]
     with pytest.raises(BundleError, match='/dataSources/rain/Default Input Set/rain'):
         extract(stub, tmp_path)
+
+
+def test_an_empty_series_stops_the_export(stub, tmp_path):
+    fetch = stub.data_source_item
+    stub.data_source_item = lambda *args, **kwargs: fetch(*args, **kwargs).iloc[:0]
+    with pytest.raises(BundleError, match='/dataSources/rain/Default Input Set/rain'):
+        extract(stub, tmp_path)
+
+
+def test_percent_in_a_data_source_name_is_escaped(stub, tmp_path):
+    stub.move_source('rain', '50% wet/rain'); extract(stub, tmp_path)
+    assert stub.series_requests == [('50%2525 wet%252Frain', 'rain', DEFAULT)]
 
 
 def test_foldered_data_source(stub, tmp_path):

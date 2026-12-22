@@ -19,20 +19,23 @@ from veneer.utils import _unicode_literal
 DATA_SOURCE_PREFIX = '/dataSources/'
 
 # Lists every use of a time series by a runoff model, link or link routing model, as
-# [element, property, data source/series, whether the series is the one Source uses].
+# [kind of owner, its position among the functional units or links, element, property,
+# data source/series, whether the series is the one Source uses].
 # Veneer's own lookup reports only the first series attached to a property, and names it as
 # the data source does. An input set can hold a different column under that name, in which
 # case Veneer would return that column's values, not the ones Source runs with.
 SERIES_USED_SCRIPT = '''
 owners = {}
+units = 0
 for c in scenario.Network.Catchments:
     for fu in c.FunctionalUnits:
         if fu.rainfallRunoffModel is not None:
-            owners[fu.rainfallRunoffModel] = c.DisplayName + ' / ' + fu.definition.Name
-for link in scenario.Network.Links:
-    owners[link] = link.DisplayName
+            owners[fu.rainfallRunoffModel] = ['runoff', units, c.DisplayName + ' / ' + fu.definition.Name]
+        units += 1
+for position, link in enumerate(scenario.Network.Links):
+    owners[link] = ['link', position, link.DisplayName]
     if link.FlowRouting is not None:
-        owners[link.FlowRouting] = link.DisplayName
+        owners[link.FlowRouting] = ['routing', position, link.DisplayName]
 
 def safe(name):
     return name.replace('#', '').replace('/', '%%2F').replace(':', '')
@@ -55,7 +58,7 @@ for group in manager.DataGroups:
                 named = [d for i in items for d in i.DataSource.Data if safe(name_of(d)) == safe(detail.Name)]
                 used = manager.GetUsedTimeSeries(input_set, ri)
                 same = len(named) == 0 or named[0].Data.TimeSeries is used
-            result.append([owners[ri.TargetObject], ri.itemName, group.Name + '/' + detail.Name, same])
+            result.append(owners[ri.TargetObject] + [ri.Member.Name, group.Name + '/' + detail.Name, same])
 '''
 
 
@@ -117,16 +120,25 @@ class BundleExtractor(SourceExtractor):
         self.input_set = self._current_input_set()
 
         self._extract_run_configuration()
-        self._check_series_used()
+        uses = self._series_used()
         self._extract_structure()
-        self._extract_runoff_configuration()
+        runoff_series = self._extract_runoff_configuration()
         self._extract_generation_configuration()
-        self._extract_routing_configuration()
+        link_series = self._extract_routing_configuration()
+        self._check_series_exported(uses, runoff_series, link_series)
 
     def _current_input_set(self):
-        name = _query('current_input_set', self.v.model.simulation.current_input_set)
+        model = self.v.model
+        name = _query('current_input_set', model.simulation.current_input_set)
         # With none selected, Source runs with the default set
-        return name or _query('default input set', self.v.model.get, 'scenario.Network.DefaultInputSet.Name')
+        name = name or _query('default input set', model.get, 'scenario.Network.DefaultInputSet.Name')
+        # Input sets are looked up by name, or by the name as Veneer writes it in a url
+        names = model.simplify_response(_query(
+            'input sets', model._safe_run, 'result = [s.Name for s in scenario.Network.InputSets]')['Response'])
+        alike = [n for n in names if _veneer_url_safe_id_string(n) == _veneer_url_safe_id_string(name)]
+        if len(alike) != 1:
+            raise BundleError('The project has %d input sets named %s, not one' % (len(alike), name))
+        return name
 
     def _extract_run_configuration(self):
         def get(expression):
@@ -144,25 +156,41 @@ class BundleExtractor(SourceExtractor):
             'timestep_seconds': int(seconds) if seconds.is_integer() else seconds,
         })
 
-    def _check_series_used(self):
-        '''Refuse inputs whose series the inputs tables couldn't state correctly.'''
+    def _series_used(self):
+        '''
+        The uses SERIES_USED_SCRIPT lists, refusing any the inputs tables would state wrongly.
+        '''
         model = self.v.model
         script = model._init_script() + SERIES_USED_SCRIPT % _unicode_literal(self.input_set)
         response = _query('time series in use', model._safe_run, script)['Response']
 
         uses = model.simplify_response(response)
         series_for = {}
-        for element, prop, series, _ in uses:
-            series_for.setdefault((element, prop), []).append(series)
-        for (element, prop), series in series_for.items():
+        for kind, position, element, prop, series, _ in uses:
+            series_for.setdefault((kind, position, element, prop), []).append(series)
+        for (_, _, element, prop), series in series_for.items():
             if len(series) > 1:
                 raise BundleError('%s of %s is fed by several time series: %s' % (
                     prop, element, ', '.join(series)))
-        for element, prop, series, is_used in uses:
+        for _, _, element, prop, series, is_used in uses:
             if not is_used:
                 raise BundleError(
                     '%s of %s: in input set %s, Source runs with a different column of the data source '
                     'from the one named %s' % (prop, element, self.input_set, series))
+        return uses
+
+    def _check_series_exported(self, uses, runoff_series, link_series):
+        '''
+        Refuse a project with a series on a property that isn't in the inputs tables: they
+        cover only the inputs veneer-py knows of for each model type.
+        '''
+        for kind, position, element, prop, series, _ in uses:
+            exported = runoff_series if kind == 'runoff' else link_series
+            # The link's own properties are reached through its routing model
+            column = 'link.' + prop if kind == 'link' else prop
+            if (position, column) not in exported:
+                raise BundleError('%s of %s is fed by the time series %s, but is not listed as an input of '
+                                  'its model, so the export would leave it out' % (prop, element, series))
 
     def _extract_structure(self):
         catchments = self.v.model.catchment
@@ -195,18 +223,21 @@ class BundleExtractor(SourceExtractor):
         inputs = self._extract_models_and_parameters(
             'catchment.runoff', 'runoff_models', 'rr', attachments=True)
         self.progress('Getting input time series')
-        self._extract_input_series(inputs)
+        self._extract_input_series(set(inputs.values()))
+        return inputs
 
     def _extract_routing_configuration(self):
-        self._extract_models_and_parameters('link.routing', 'routing_models', 'fr', attachments=True)
+        inputs = self._extract_models_and_parameters('link.routing', 'routing_models', 'fr', attachments=True)
         self._extract_models_and_parameters('link.constituents', 'transportmodels', 'cr')
+        return inputs
 
     def _extract_models_and_parameters(self, path, model_fn, param_prefix, attachments=False, **kwargs):
         '''
         Write the table of models, and for each model type its parameter values and scalar
         input values and, with attachments, the time series and functions attached to it.
 
-        Returns the data source paths in the time series tables, without repeats.
+        Returns the data source paths in the time series tables, by the position of the element
+        among all of them and the input's name.
         '''
         self.progress('Getting %s' % path)
         source = self.v.model
@@ -247,15 +278,16 @@ class BundleExtractor(SourceExtractor):
         write(param_prefix, parameters, 'tabulate_parameters', source.tabulate_parameters)
         write(param_prefix + 'i', inputs, 'tabulate_input_values', source.tabulate_input_values)
         if not attachments:
-            return []
+            return {}
 
         series = write(param_prefix + '-inputs', inputs, 'tabulate_inputs', source.tabulate_inputs,
                        input_set=self.input_set)
         # tabulate_functions covers inputs only
         write(param_prefix + '-functions', either, 'get_functions', source._tabulate_properties,
               lambda m: either[m], source.get_functions)
-        return _without_repeats(
-            path for m in types for p in inputs[m] for path in series[m][p] if path)
+        positions = {m: [i for i, other in enumerate(models) if other == m] for m in types}
+        return {(position, p): path for m in types for p in inputs[m]
+                for position, path in zip(positions[m], series[m][p]) if path}
 
     def _extract_input_series(self, paths):
         columns = []
@@ -277,12 +309,16 @@ class BundleExtractor(SourceExtractor):
         # double_escape_slashes) and then compares names, in which a / is written %2F, except
         # that a data source's folders are separated by / itself.
         double = self.v.double_escape_slashes
-        group = group.replace('?', '%3F').replace('/', '%252F' if double else '%2F')
-        item, input_set = [n.replace('%', '%2525' if double else '%25').replace('?', '%3F')
-                           for n in (item, _veneer_url_safe_id_string(self.input_set))]
+        group, item, input_set = [
+            n.replace('%', '%2525' if double else '%25').replace('?', '%3F')
+            for n in (group, item, _veneer_url_safe_id_string(self.input_set))]
+        group = group.replace('/', '%252F' if double else '%2F')
         frame = _query('Getting series %s' % path, self.v.data_source_item, group, item, input_set=input_set)
         if len(frame.columns) != 1:
             raise BundleError('%s: expected one time series, but Veneer returned %d' % (path, len(frame.columns)))
+
+        if not len(frame):
+            raise BundleError('%s: the time series is empty' % path)
 
         column = frame.columns[0]
         period = (frame.index[0], frame.index[-1])
