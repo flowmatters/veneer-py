@@ -203,6 +203,8 @@ class StubModel:
             result = _response([u if len(u) == 8 else u + [u[5]] for u in uses])
         elif 'UnaccountedDifferenceMode' in script:
             result = _response(self.stub.gauges)
+        elif 'GetInputSetItem' in script:
+            result = _response([[name, self.stub.used_item()] for name in self.stub.series])
         elif 'InputSets' in script:
             result = _response(self.stub.input_sets)
         return {'Exception': None, 'Response': result}
@@ -224,6 +226,8 @@ class StubVeneer:
         self.input_sets = [DEFAULT]
         self.selected = DEFAULT
         self.sets_without_data = []
+        self.items = None                 # the input sets of each item of a data source, if not one each
+        self.parents = {}                 # input set -> its parent
         self.constituent_sources = ['Default']
         self.areas = [('A', 'Forest', 4e6), ('B', 'Forest', 5e6)]
         fed = {'rainfall': [(RAIN, 'rain')], 'pet': [(RAIN, 'rain')]}
@@ -299,6 +303,24 @@ class StubVeneer:
     def shown(self, source, series):
         return '%s/%s' % (self.folders.get(source, source), series)
 
+    def item_sets(self):
+        if self.items is not None:
+            return self.items
+        return [[s] for s in self.input_sets if s not in self.sets_without_data]
+
+    def used_item(self):
+        '''The position of the item Source uses, as Source 6.10 chooses it, or -1.'''
+        items = self.item_sets()
+        if len(items) == 1:
+            return 0
+        name = self.selected or self.input_sets[0]
+        while name is not None:
+            for i, sets in enumerate(items):
+                if name in sets:
+                    return i
+            name = self.parents.get(name)
+        return -1
+
     # --- Veneer
 
     def status(self):
@@ -346,9 +368,9 @@ class StubVeneer:
                 'StartDate': '01/01/2007 00:00:00', 'EndDate': '01/03/2007 00:00:00'}} for n in series]
         return [{
             'id': '/dataSources/' + self.folders.get(name, name), 'Name': name,
-            'Items': [{'Name': s, 'InputSets': [s], 'Details': details(series),
+            'Items': [{'Name': '/'.join(sets), 'InputSets': sets, 'Details': details(series),
                        'Filename': 'C:\\Users\\%s\\%s.csv' % (self.user, name)}
-                      for s in self.input_sets if s not in self.sets_without_data]
+                      for sets in self.item_sets()]
         } for name, series in self.series.items()]
 
     def data_source_item(self, source, name=None, input_set='__all__'):
@@ -627,9 +649,70 @@ def test_series_from_another_input_set_stop_the_export(stub, tmp_path):
 
 
 def test_data_source_without_the_selected_input_set_stops_the_export(stub, tmp_path):
-    stub.input_sets = [DEFAULT, 'Dry']; stub.selected = 'Dry'; stub.sets_without_data = ['Dry']
+    stub.input_sets = [DEFAULT, 'Wet', 'Dry']; stub.selected = 'Dry'; stub.sets_without_data = ['Dry']
     with pytest.raises(BundleError, match='rain.*Dry'):
         extract(stub, tmp_path)
+
+
+def test_a_data_source_for_one_other_input_set_is_used(stub, tmp_path):
+    # Source uses a data source's only item whatever the input set
+    stub.input_sets = [DEFAULT, 'Dry']; stub.selected = 'Dry'; stub.sets_without_data = ['Dry']
+    stub.move_source('rain', 'Weather/rain')
+    extract(stub, tmp_path)
+    path = '/dataSources/Weather/rain/Dry/rain'
+    assert stub.series_requests == [('Weather%252Frain', 'rain', DEFAULT)]
+    assert list(read(tmp_path, 'input_series').columns) == [path]
+    assert set(read(tmp_path, 'rr-inputs-M')['pet']) == {path}
+    assert list(json.loads((tmp_path/'input_series.json').read_text())) == [path]
+
+
+def test_a_parent_input_set_supplies_the_series(stub, tmp_path):
+    stub.input_sets = [DEFAULT, 'Dry', 'Drier']; stub.selected = 'Drier'; stub.sets_without_data = ['Drier']
+    stub.parents = {'Drier': 'Dry'}
+    extract(stub, tmp_path)
+    assert stub.series_requests == [('rain', 'rain', 'Dry')]
+
+
+@pytest.mark.parametrize('items', [
+    [['Base'], ['Base']], [['Base'], ['Base#']],      # Veneer would take the first
+    [[]]])                                              # Veneer has no name for it
+def test_an_item_veneer_cannot_find_by_input_set_stops_the_export(stub, tmp_path, items):
+    stub.input_sets = ['Base', 'Base#', 'Dry']; stub.selected = 'Dry'
+    stub.items = items; stub.parents = {'Dry': 'Base'}
+    with pytest.raises(BundleError, match='rain.*Dry'):
+        extract(stub, tmp_path)
+
+
+def test_an_item_is_found_by_a_name_only_it_has(stub, tmp_path):
+    stub.input_sets = ['Base', 'Wet', 'Dry']; stub.selected = 'Dry'
+    stub.items = [['Base', 'Wet'], ['Base']]; stub.parents = {'Dry': 'Base'}
+    extract(stub, tmp_path)
+    assert stub.series_requests == [('rain', 'rain', 'Wet')]
+
+
+def test_data_sources_listed_differently_by_source_and_veneer_stop_the_export(stub, tmp_path):
+    listed = stub.data_sources
+    stub.data_sources = lambda: [dict(d, Name='other') for d in listed()]
+    with pytest.raises(BundleError, match='data sources'):
+        extract(stub, tmp_path)
+
+
+@pytest.mark.parametrize('column, same', [(0, True), (1, False)])
+def test_the_column_is_checked_in_the_item_source_uses(column, same):
+    # The item isn't for the current input set
+    series = [SourceObject(name=n) for n in ('rain', 'pet')]
+    data = [SourceObject(Data=SourceObject(TimeSeries=t), DataInformation=None) for t in series]
+    current = SourceObject(Name='Dry')
+    item = SourceObject(InputSets=[SourceObject(Name='Base')], DataSource=SourceObject(Data=data))
+    usage = SourceObject(ReflectedItem=object())
+    group = SourceObject(InputSetItems=[item], GetInputSetItem=lambda s: item if s is current else None,
+                         DataDetails=[SourceObject(Name='rain', Usages=[usage])])
+    manager = SourceObject(DataGroups=[group], GetUsedTimeSeries=lambda s, reflected: series[column])
+    variables = {
+        'network': SourceObject(InputSets=[current], DataManager=manager, FunctionManager=SourceObject(Functions=[])),
+        'find_owner': lambda usage: ['runoff', 0, 'A'], 'property_of': lambda usage: 'pet', 'path_of': lambda g: 'rain'}
+    exec(veneer.bundle.USES_SCRIPT % "'Dry'", variables)
+    assert variables['result'] == [['time series', 'runoff', 0, 'A', 'pet', 'rain/rain', same, '0/0']]
 
 
 def test_a_series_that_cannot_be_fetched_stops_the_export(stub, tmp_path):

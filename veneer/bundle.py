@@ -211,7 +211,8 @@ def name_of(item):
 input_set = [s for s in network.InputSets if s.Name == %s][0]
 result = []
 for g, group in enumerate(network.DataManager.DataGroups):
-    items = [i for i in group.InputSetItems if input_set in list(i.InputSets)]
+    item = group.GetInputSetItem(input_set)
+    items = [] if item is None else [item]
     for d, detail in enumerate(group.DataDetails):
         named = [x for i in items for x in i.DataSource.Data if safe(name_of(x)) == safe(detail.Name)]
         for usage in detail.Usages:
@@ -224,6 +225,18 @@ for g, group in enumerate(network.DataManager.DataGroups):
 for f, function in enumerate(network.FunctionManager.Functions):
     for usage in function.Usages:
         result.append(describe('function', usage, function.FullName, True, str(f)))
+'''
+
+# Lists the name of each data source, with the position of the item (the set of time series) it
+# gives an input set, or -1 for none. An item needn't be for that input set: Source also uses
+# one for a parent of the input set, or the only item there is.
+USED_ITEMS_SCRIPT = '''
+network = scenario.Network
+input_set = [s for s in network.InputSets if s.Name == %s][0]
+result = []
+for group in network.DataManager.DataGroups:
+    used = group.GetInputSetItem(input_set)
+    result.append([group.Name, ([i for i, item in enumerate(group.InputSetItems) if item is used] + [-1])[0]])
 '''
 
 # Stops Source saving the results or log of a run to files, usually beside the project, and
@@ -312,6 +325,7 @@ class BundleExtractor(SourceExtractor):
         self.progress('Getting data sources')
         self.data_sources = _query('data_sources', self.v.data_sources)
         self.input_set = self._current_input_set()
+        self.used_items = self._used_items()
 
         self._extract_run_configuration()
         self._extract_structure()
@@ -338,6 +352,15 @@ class BundleExtractor(SourceExtractor):
         if len(alike) != 1:
             raise BundleError('The project has %d input sets named %s, not one' % (len(alike), name))
         return name
+
+    def _used_items(self):
+        '''The position of the item of each data source that Source uses, or -1.'''
+        model = self.v.model
+        script = model._init_script() + USED_ITEMS_SCRIPT % _unicode_literal(self.input_set)
+        used = model.simplify_response(_query('items of data sources', model._safe_run, script)['Response']) or []
+        if [name for name, _ in used] != [source['Name'] for source in self.data_sources]:
+            raise BundleError('Source and Veneer list different data sources')
+        return [position for _, position in used]
 
     def _extract_run_configuration(self):
         def get(expression):
@@ -552,14 +575,14 @@ class BundleExtractor(SourceExtractor):
     def _input_series(self, path):
         '''The series at a data source path, named by that path, and its metadata.'''
         group, item = self._split_path(path)
-        summary = self._series_summary(path, group, item)
+        summary, input_set = self._series_summary(path, group, item)
         # data_source_item escapes none of these. Veneer decodes a url twice (once, without
         # double_escape_slashes) and then compares names, in which a / is written %2F, except
         # that a data source's folders are separated by / itself.
         double = self.v.double_escape_slashes
         group, item, input_set = [
             n.replace('%', '%2525' if double else '%25').replace('?', '%3F')
-            for n in (group, item, _veneer_url_safe_id_string(self.input_set))]
+            for n in (group, item, _veneer_url_safe_id_string(input_set))]
         group = group.replace('/', '%252F' if double else '%2F')
         frame = _query('Getting series %s' % path, self.v.data_source_item, group, item, input_set=input_set)
         if len(frame.columns) != 1:
@@ -595,15 +618,28 @@ class BundleExtractor(SourceExtractor):
         return source[len(DATA_SOURCE_PREFIX):-len(input_set)], item
 
     def _series_summary(self, path, group, item):
+        '''Veneer's summary of a series, and the name of an input set it gives that series for.'''
         matches = [
-            detail['TimeSeries']
-            for source in self.data_sources if source['id'] == DATA_SOURCE_PREFIX + group
-            for input_set in source['Items'] if self.input_set in input_set['InputSets']
-            for detail in input_set['Details'] if _veneer_url_safe_id_string(detail['Name']) == item]
+            (detail['TimeSeries'], input_set)
+            for source, used in zip(self.data_sources, self.used_items)
+            if source['id'] == DATA_SOURCE_PREFIX + group and used >= 0
+            for input_set in self._name_for_item(source['Items'], used)
+            for detail in source['Items'][used]['Details'] if _veneer_url_safe_id_string(detail['Name']) == item]
         if len(matches) != 1:
             raise BundleError('%s: data source %s has %d series of that name in input set %s, not one' % (
                 path, group, len(matches), self.input_set))
         return matches[0]
+
+    def _name_for_item(self, items, used):
+        '''
+        A list of one input set that only the item in position used is for, or of none.
+
+        Veneer finds an item by input set, taking the first it comes to.
+        '''
+        names = [[_veneer_url_safe_id_string(n) for n in i['InputSets']] for i in items]
+        only = [n for n in items[used]['InputSets']
+                if sum(_veneer_url_safe_id_string(n) in others for others in names) == 1]
+        return [self.input_set] if self.input_set in only else only[:1]
 
     def extract_flow_results(self):
         '''
