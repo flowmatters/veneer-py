@@ -87,7 +87,7 @@ class StubElements(VeneerNetworkElementActions):
 
     def get_functions(self, parameter, by_name=False, **kwargs):
         self.stub.check('get_functions')
-        return self._answers('functions', parameter, lambda r: r.functions.get(parameter, ''))
+        return self._answers('functions', parameter, lambda r: r.functions.get(parameter, '').split(',')[0])
 
     def tabulate_parameters(self, *args, **kwargs):
         self.stub.check('tabulate_parameters')
@@ -171,15 +171,17 @@ class StubModel:
         self.scripts.append(script)
         result = None
         if 'Usages' in script:
-            uses = []
+            uses = list(self.stub.other_uses)
             for kind, rows in (('runoff', self.stub.runoff), ('routing', self.stub.links)):
                 for position, row in enumerate(rows):
-                    for prop, series in row.series.items():
+                    def use(what, prop, name, same=True):
                         # A link's own properties are reached through its routing model
-                        on_link = prop.startswith('link.')
-                        uses += [['link' if on_link else kind, position, ' / '.join(row.names),
-                                  prop.split('.')[-1], '%s/%s' % fed_by, fed_by not in self.stub.mismatched]
-                                 for fed_by in series]
+                        owner = 'link' if prop.startswith('link.') else kind
+                        return [what, owner, position, ' / '.join(row.names), prop.split('.')[-1], name, same]
+                    uses += [use('time series', prop, '%s/%s' % fed_by, fed_by not in self.stub.mismatched)
+                             for prop, series in row.series.items() for fed_by in series]
+                    uses += [use('function', prop, name)
+                             for prop, names in row.functions.items() for name in names.split(',')]
             result = _response(uses)
         elif 'InputSets' in script:
             result = _response(self.stub.input_sets)
@@ -213,6 +215,7 @@ class StubVeneer:
         self.silent = set()
         self.extra_values = {}
         self.mismatched = set()
+        self.other_uses = []
         self.failing = set()
         self.tabulating = None
         self.series_requests = []
@@ -389,6 +392,53 @@ def test_a_series_no_inputs_table_covers_stops_the_export(stub, tmp_path, rows, 
     row.series = dict(row.series, **{prop: [(RAIN, 'rain')]})
     with pytest.raises(BundleError, match='%s of %s.*rain/rain' % (name, element)):
         extract(stub, tmp_path)
+
+
+@pytest.mark.parametrize('rows, prop, element, name', [
+    ('runoff', 'store', 'B / Forest', 'store'),
+    ('links', 'link.Flux', 'link 1', 'Flux'),
+    ('links', 'y', 'link 1', 'y')])
+def test_a_function_no_table_covers_stops_the_export(stub, tmp_path, rows, prop, element, name):
+    getattr(stub, rows)[-1].functions = {prop: '$g'}
+    with pytest.raises(BundleError, match='%s of %s.*function \\$g' % (name, element)):
+        extract(stub, tmp_path)
+
+
+def test_functions_the_tables_cover_are_exported(stub, tmp_path):
+    stub.links[0].functions = {'link.RainFall': '$rain', 'x': '$x'}
+    extract(stub, tmp_path)
+    df = read(tmp_path, 'fr-functions-R')
+    assert list(df['link.RainFall']) == ['$rain'] and list(df['x']) == ['$x']
+
+
+def test_several_functions_on_one_property_stop_the_export(stub, tmp_path):
+    stub.runoff[1].functions = {'k': '$f,$g'}      # Source names only one
+    with pytest.raises(BundleError, match='k of B / Forest.*\\$f.*\\$g'):
+        extract(stub, tmp_path)
+
+
+@pytest.mark.parametrize('what, name', [('time series', 'rain/rain'), ('function', '$g')])
+def test_a_use_on_any_other_object_stops_the_export(stub, tmp_path, what, name):
+    stub.other_uses = [[what, 'other', -1, 'node Weir', 'Level', name, True]]
+    with pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    assert 'Level of node Weir' in str(e.value) and '%s %s' % (what, name) in str(e.value)
+
+
+def test_every_use_that_cannot_be_exported_is_listed(stub, tmp_path):
+    stub.other_uses = [
+        ['time series', 'other', -1, 'node Gauge', 'GaugingFlow', 'rain/rain', True],
+        ['function', 'other', -1, 'catchment A', 'area', '$g', True],
+        ['function', 'other', -1, 'catchment A', 'area', '$g', True]]
+    stub.runoff[0].series['k'] = [(RAIN, 'rain')]
+    stub.runoff[1].functions = {'store': '$h'}
+    stub.links[0].series = {'link.RainFall': [(RAIN, 'rain'), ('gauge', 'other')]}
+    with pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    for text in ('GaugingFlow of node Gauge', 'area of catchment A', 'k of A / Forest',
+                 'store of B / Forest', 'RainFall of link 1', 'gauge/other'):
+        assert text in str(e.value)
+    assert stub.series_requests == []
 
 
 def test_a_link_series_is_not_covered_by_another_links(stub, tmp_path):

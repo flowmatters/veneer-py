@@ -18,24 +18,71 @@ from veneer.utils import _unicode_literal
 
 DATA_SOURCE_PREFIX = '/dataSources/'
 
-# Lists every use of a time series by a runoff model, link or link routing model, as
-# [kind of owner, its position among the functional units or links, element, property,
-# data source/series, whether the series is the one Source uses].
+# Lists every use of a time series or function in the scenario, as
+# ['time series' or 'function', kind of owner, its position among the functional units or links,
+# element, property, data source/series or function, whether the series is the one Source uses].
+#
+# The uses come from Source's data and function managers, which hold them for every kind of
+# object. The kind is runoff, routing or link for the objects the exported tables cover, and
+# other for everything else, whose elements are looked up only to name them.
+#
 # Veneer's own lookup reports only the first series attached to a property, and names it as
 # the data source does. An input set can hold a different column under that name, in which
 # case Veneer would return that column's values, not the ones Source runs with.
-SERIES_USED_SCRIPT = '''
+USES_SCRIPT = '''
 owners = {}
+
+def other(target, name):
+    if target is not None:
+        owners[target] = ['other', -1, name]
+
+def each(target, name):
+    return getattr(target, name, None) or []
+
+network = scenario.Network
+for element in network.ConstituentsManagement.Elements:
+    name = 'constituents of %%s' %% element.DisplayName
+    data = getattr(element, 'Data', None)
+    for model in each(data, 'ProcessingModels'):
+        other(model.Model, name + ' / ' + model.Constituent.Name)
+    for played in each(data, 'ConstituentPlayedValues'):
+        other(played, name + ' / ' + played.Constituent.Name)
+    for unit in each(element, 'FunctionalUnitData'):
+        for model in each(unit, 'ConstituentModels'):
+            for source in each(model, 'ConstituentSources'):
+                other(source.GenerationModel,
+                      name + ' / ' + unit.DisplayName + ' / ' + model.Constituent.Name)
+for variable in network.FunctionManager.Variables:
+    other(variable, 'variable ' + variable.Name)
+for node in network.Nodes:
+    other(node, 'node ' + node.Name)
+    other(node.NodeModel, 'node ' + node.Name)
 units = 0
-for c in scenario.Network.Catchments:
+for c in network.Catchments:
+    other(c, 'catchment ' + c.DisplayName)
+    other(getattr(c, 'characteristics', None), 'catchment ' + c.DisplayName)
     for fu in c.FunctionalUnits:
+        name = c.DisplayName + ' / ' + fu.definition.Name
+        other(fu, 'functional unit ' + name)
         if fu.rainfallRunoffModel is not None:
-            owners[fu.rainfallRunoffModel] = ['runoff', units, c.DisplayName + ' / ' + fu.definition.Name]
+            owners[fu.rainfallRunoffModel] = ['runoff', units, name]
         units += 1
-for position, link in enumerate(scenario.Network.Links):
+for position, link in enumerate(network.Links):
     owners[link] = ['link', position, link.DisplayName]
     if link.FlowRouting is not None:
         owners[link.FlowRouting] = ['routing', position, link.DisplayName]
+
+def describe(what, usage, name, same):
+    ri = usage.ReflectedItem
+    target = None if ri is None else ri.TargetObject
+    prop = 'an unknown property' if ri is None or ri.Member is None else ri.Member.Name
+    if target is None:
+        owner = ['other', -1, usage.Name or 'an unknown object']
+    elif target in owners:
+        owner = owners[target]
+    else:
+        owner = ['other', -1, usage.Name or 'an object of type ' + target.GetType().FullName]
+    return [what] + owner + [prop, name, same]
 
 def safe(name):
     return name.replace('#', '').replace('/', '%%2F').replace(':', '')
@@ -43,22 +90,21 @@ def safe(name):
 def name_of(item):
     return item.Data.TimeSeries.name if item.DataInformation is None else item.DataInformation.Name
 
-input_set = [s for s in scenario.Network.InputSets if s.Name == %s][0]
-manager = scenario.Network.DataManager
+input_set = [s for s in network.InputSets if s.Name == %s][0]
 result = []
-for group in manager.DataGroups:
+for group in network.DataManager.DataGroups:
     items = [i for i in group.InputSetItems if input_set in list(i.InputSets)]
     for detail in group.DataDetails:
-        same = None
+        named = [d for i in items for d in i.DataSource.Data if safe(name_of(d)) == safe(detail.Name)]
         for usage in detail.Usages:
-            ri = usage.ReflectedItem
-            if ri is None or ri.TargetObject not in owners:
-                continue
-            if same is None:
-                named = [d for i in items for d in i.DataSource.Data if safe(name_of(d)) == safe(detail.Name)]
-                used = manager.GetUsedTimeSeries(input_set, ri)
-                same = len(named) == 0 or named[0].Data.TimeSeries is used
-            result.append(owners[ri.TargetObject] + [ri.Member.Name, group.Name + '/' + detail.Name, same])
+            same = True
+            if named and usage.ReflectedItem is not None:
+                used = network.DataManager.GetUsedTimeSeries(input_set, usage.ReflectedItem)
+                same = named[0].Data.TimeSeries is used
+            result.append(describe('time series', usage, group.Name + '/' + detail.Name, same))
+for function in network.FunctionManager.Functions:
+    for usage in function.Usages:
+        result.append(describe('function', usage, function.FullName, True))
 '''
 
 
@@ -120,12 +166,12 @@ class BundleExtractor(SourceExtractor):
         self.input_set = self._current_input_set()
 
         self._extract_run_configuration()
-        uses = self._series_used()
         self._extract_structure()
-        runoff_series = self._extract_runoff_configuration()
+        runoff = self._extract_runoff_configuration()
         self._extract_generation_configuration()
-        link_series = self._extract_routing_configuration()
-        self._check_series_exported(uses, runoff_series, link_series)
+        links = self._extract_routing_configuration()
+        self._check_uses({'runoff': runoff, 'routing': links, 'link': links})
+        self._extract_input_series(set(runoff['time series'].values()))
 
     def _current_input_set(self):
         model = self.v.model
@@ -156,41 +202,45 @@ class BundleExtractor(SourceExtractor):
             'timestep_seconds': int(seconds) if seconds.is_integer() else seconds,
         })
 
-    def _series_used(self):
+    def _check_uses(self, exported):
         '''
-        The uses SERIES_USED_SCRIPT lists, refusing any the inputs tables would state wrongly.
+        Refuse a project that uses a time series or function anywhere the exported tables don't
+        state it, listing every such use.
+
+        exported: kind of owner -> what _extract_models_and_parameters returned for its models.
         '''
         model = self.v.model
-        script = model._init_script() + SERIES_USED_SCRIPT % _unicode_literal(self.input_set)
-        response = _query('time series in use', model._safe_run, script)['Response']
+        script = model._init_script() + USES_SCRIPT % _unicode_literal(self.input_set)
+        response = _query('uses of time series and functions', model._safe_run, script)['Response']
 
-        uses = model.simplify_response(response)
-        series_for = {}
-        for kind, position, element, prop, series, _ in uses:
-            series_for.setdefault((kind, position, element, prop), []).append(series)
-        for (_, _, element, prop), series in series_for.items():
-            if len(series) > 1:
-                raise BundleError('%s of %s is fed by several time series: %s' % (
-                    prop, element, ', '.join(series)))
-        for _, _, element, prop, series, is_used in uses:
-            if not is_used:
-                raise BundleError(
-                    '%s of %s: in input set %s, Source runs with a different column of the data source '
-                    'from the one named %s' % (prop, element, self.input_set, series))
-        return uses
+        problems = []
+        covered = {}
+        for what, kind, position, element, prop, name, is_used in model.simplify_response(response):
+            if kind in exported:
+                covered.setdefault((what, kind, position, element, prop), []).append((name, is_used))
+            else:
+                problems.append('%s of %s: %s %s is on something the export doesn\'t cover' % (
+                    prop, element, what, name))
 
-    def _check_series_exported(self, uses, runoff_series, link_series):
-        '''
-        Refuse a project with a series on a property that isn't in the inputs tables: they
-        cover only the inputs veneer-py knows of for each model type.
-        '''
-        for kind, position, element, prop, series, _ in uses:
-            exported = runoff_series if kind == 'runoff' else link_series
+        for (what, kind, position, element, prop), uses in covered.items():
+            names = ', '.join(name for name, _ in uses)
             # The link's own properties are reached through its routing model
             column = 'link.' + prop if kind == 'link' else prop
-            if (position, column) not in exported:
-                raise BundleError('%s of %s is fed by the time series %s, but is not listed as an input of '
-                                  'its model, so the export would leave it out' % (prop, element, series))
+            if (position, column) not in exported[kind][what]:
+                problem = '%s %s is on a property not listed as an input%s of its model' % (
+                    what, names, ' or parameter' if what == 'function' else '')
+            elif len(uses) > 1:
+                problem = 'several %s apply: %s' % ('functions' if what == 'function' else what, names)
+            elif not uses[0][1]:
+                problem = 'in input set %s, Source runs with a different column of the data source from %s' % (
+                    self.input_set, names)
+            else:
+                continue
+            problems.append('%s of %s: %s' % (prop, element, problem))
+
+        if problems:
+            raise BundleError('The export can\'t state %d use(s) of time series or functions: %s' % (
+                len(problems), '; '.join(problems)))
 
     def _extract_structure(self):
         catchments = self.v.model.catchment
@@ -220,24 +270,20 @@ class BundleExtractor(SourceExtractor):
                       index='Catchment', columns='Functional Unit', values='area')
 
     def _extract_runoff_configuration(self):
-        inputs = self._extract_models_and_parameters(
-            'catchment.runoff', 'runoff_models', 'rr', attachments=True)
-        self.progress('Getting input time series')
-        self._extract_input_series(set(inputs.values()))
-        return inputs
+        return self._extract_models_and_parameters('catchment.runoff', 'runoff_models', 'rr', attachments=True)
 
     def _extract_routing_configuration(self):
-        inputs = self._extract_models_and_parameters('link.routing', 'routing_models', 'fr', attachments=True)
+        routing = self._extract_models_and_parameters('link.routing', 'routing_models', 'fr', attachments=True)
         self._extract_models_and_parameters('link.constituents', 'transportmodels', 'cr')
-        return inputs
+        return routing
 
     def _extract_models_and_parameters(self, path, model_fn, param_prefix, attachments=False, **kwargs):
         '''
         Write the table of models, and for each model type its parameter values and scalar
         input values and, with attachments, the time series and functions attached to it.
 
-        Returns the data source paths in the time series tables, by the position of the element
-        among all of them and the input's name.
+        With attachments, returns the paths in the time series tables and the names in the function
+        tables, each by the position of the element among all of them and the property's name.
         '''
         self.progress('Getting %s' % path)
         source = self.v.model
@@ -278,18 +324,22 @@ class BundleExtractor(SourceExtractor):
         write(param_prefix, parameters, 'tabulate_parameters', source.tabulate_parameters)
         write(param_prefix + 'i', inputs, 'tabulate_input_values', source.tabulate_input_values)
         if not attachments:
-            return {}
+            return None
 
         series = write(param_prefix + '-inputs', inputs, 'tabulate_inputs', source.tabulate_inputs,
                        input_set=self.input_set)
         # tabulate_functions covers inputs only
-        write(param_prefix + '-functions', either, 'get_functions', source._tabulate_properties,
-              lambda m: either[m], source.get_functions)
-        positions = {m: [i for i, other in enumerate(models) if other == m] for m in types}
-        return {(position, p): path for m in types for p in inputs[m]
-                for position, path in zip(positions[m], series[m][p]) if path}
+        functions = write(param_prefix + '-functions', either, 'get_functions', source._tabulate_properties,
+                          lambda m: either[m], source.get_functions)
+
+        def attached(tables, properties):
+            return {(position, p): name for m in types for p in properties[m]
+                    for position, name in zip([i for i, other in enumerate(models) if other == m], tables[m][p])
+                    if name}
+        return {'time series': attached(series, inputs), 'function': attached(functions, either)}
 
     def _extract_input_series(self, paths):
+        self.progress('Getting input time series')
         columns = []
         metadata = {}
         for path in sorted(paths):
