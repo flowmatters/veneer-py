@@ -499,12 +499,19 @@ for group in network.DataManager.DataGroups:
     item = group.GetInputSetItem(input_set)
     data = [] if item is None else list(item.DataSource.Data)
     for detail in group.DataDetails:
-        shorter = [d for d in detail.AssociatedData if any(d is x for x in data)
-                   and not TimeTools.SmallerTimeStep(step, d.Data.TimeSeries.timeStep) == step]
-        if not shorter or not any(usage.ReflectedItem is not None and usage.ReflectedItem.TargetObject is not None
-                                  and usage.ReflectedItem.TargetObject in tabled for usage in detail.Usages):
+        if not any(usage.ReflectedItem is not None and usage.ReflectedItem.TargetObject is not None
+                   and usage.ReflectedItem.TargetObject in tabled for usage in detail.Usages):
             continue
         name = group.Name + ' / ' + detail.Name
+        try:
+            shorter = [d for d in detail.AssociatedData if any(d is x for x in data)
+                       and not TimeTools.SmallerTimeStep(step, d.Data.TimeSeries.timeStep) == step]
+        except Exception:
+            # Source can't compare some steps, eg irregular ones
+            result.append(['unclear step', name])
+            continue
+        if not shorter:
+            continue
         if any(d.DataInformation is None or str(d.DataInformation.AggregationMethod) == 'NotSet' for d in shorter):
             result.append(['not aggregated', name])
         else:
@@ -528,6 +535,8 @@ UNSTATED = {
                   'export doesn\'t state (use series with the time step of the run)',
     'not aggregated': 'input time series with a shorter time step than the run and no aggregation method, so Source '
                       'won\'t run the project (use series with the time step of the run)',
+    'unclear step': 'input time series with a time step, eg an irregular one, that can\'t be compared with the run\'s '
+                    '(use series with the time step of the run)',
 }
 
 # Says where the runoff from a link's catchment enters it in a run, as [whether at the end, [[link,

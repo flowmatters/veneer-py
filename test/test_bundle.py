@@ -1677,8 +1677,9 @@ KINDS = {
     'lag storage': 'a link with lag routing holds water at the start of the run',
     'unit off': 'a functional unit is switched off',
     'shared link': 'two catchments are on the same link',
-    'aggregated': 'Source aggregates such a series',
+    'aggregated': 'Source aggregates a shorter one',
     'not aggregated': 'no aggregation method is set for it',
+    'unclear step': 'can\'t be compared with the run\'s',
 }
 
 
@@ -1731,7 +1732,12 @@ def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=()):
     uses: (object, property) for the functions
     """
     tools = types.ModuleType('TIME.DataTypes.TimeTools')
-    tools.SmallerTimeStep = lambda a, b: a if a.seconds <= b.seconds else b
+
+    def smaller(a, b):
+        if b.seconds is None:
+            raise Exception('Cannot decide which is smaller')       # as Source does for irregular steps
+        return a if a.seconds <= b.seconds else b
+    tools.SmallerTimeStep = smaller
     parent = types.ModuleType('TIME.DataTypes')
     parent.TimeTools = tools
     root = types.ModuleType('TIME')
@@ -1864,6 +1870,14 @@ def test_shorter_series_that_reach_the_tables_are_found(monkeypatch):
         ['aggregated', 'climate / hourly'], ['aggregated', 'climate / on a link'],
         ['aggregated', 'climate / on routing'], ['aggregated', 'climate / on both'],
         ['not aggregated', 'climate / no method'], ['not aggregated', 'climate / unknown']]
+
+
+def test_only_a_series_that_reaches_the_tables_needs_a_step_that_can_be_compared(monkeypatch):
+    link = _settings('link 1')
+    data = [('unused', None, 'Sum', []), ('observed', None, 'Sum', [Gauge()]), ('irregular', None, 'Sum', [link]),
+            ('hourly', 3600, 'Sum', [link])]
+    assert _unstated(monkeypatch, links=[link], data=data) == [
+        ['unclear step', 'climate / irregular'], ['aggregated', 'climate / hourly']]
 
 
 # --- Analysis type

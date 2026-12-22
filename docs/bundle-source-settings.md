@@ -63,7 +63,7 @@ Saved properties that aren't listed are exported as they are, are part of a sett
 
 | Property | Decision | Reason |
 |---|---|---|
-| `RunOffAtEnd` | exported, or refused if off with routing whose tables can't state it | where runoff enters the link. The saved value on each link is replaced when a run starts |
+| `RunOffAtEnd` | exported, or refused if off with routing whose tables can't state it | where runoff enters the link. The value on each link isn't saved, and is set only when a run starts |
 | `SelectedInputSet` | exported; refused if it holds changes to the model | a run applies the changes. It uses the data of the topmost input set |
 | `SnapshotRunningConfiguration`, `SnapshotContainer` | refused if the run starts from a snapshot | taking snapshots only records |
 | `_operationsMaster`, `OperationsForecastManager` | refused if river operations are on | can replace inputs |
@@ -81,5 +81,5 @@ Saved properties that aren't listed are exported as they are, are part of a sett
 
 | Property | Decision | Reason |
 |---|---|---|
-| `AggregationMethod` | refused if a series on a runoff model, link or routing has a shorter time step than the run | Source aggregates it, or won't run the project if no method is set. Otherwise no effect |
+| `AggregationMethod` | refused if a series on a runoff model, link or routing has a shorter time step than the run, or one that can't be compared with it | Source aggregates a shorter one, or won't run the project if no method is set. On an ordinary gauge, or left over from a replaced model, it has no effect on flow, but Source still won't run the project if no method is set |
 | `ReloadOnRun` | reloaded first with `--project`; refused with `--port` | a run reads the file again |

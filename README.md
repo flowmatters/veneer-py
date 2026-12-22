@@ -118,7 +118,7 @@ The exported values must be the ones a run in Source would use, so what happens 
 * a link with storage routing has a rating curve with dead storage, or a rating curve together with rain or evaporation on the link. Any other rating curve doesn't matter;
 * a link with lag routing holds water at the start of the run;
 * a functional unit is switched off, or two catchments are on the same link, where Source runs only one of them;
-* a time series on a runoff model, a link or its routing has a shorter time step than the run. Source aggregates such a series, or won't run the project if no aggregation method is set for it. Use a series with the time step of the run instead. Series on an ordinary gauge, or left over from models that have been replaced, don't stop the export;
+* a time series on a runoff model, a link or its routing has a shorter time step than the run, or one that can't be compared with the run's, such as an irregular one. Source aggregates a shorter one, or won't run the project if no aggregation method is set for it. Use a series with the time step of the run instead. Series on an ordinary gauge, or left over from models that have been replaced, don't stop the export;
 * the project has more than one constituent source;
 * two catchments, or two functional units of a catchment, have the same name.
 
