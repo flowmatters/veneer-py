@@ -105,11 +105,13 @@ def start_source(exe, project, *, scenario=None, plugins=(), version=None) -> 'S
         job = _tie_to_this_program(popen)
         return SourceProcess(popen, job, port, version)
     except BaseException:
-        manage.kill_all_now([popen])
-        if job is not None:
-            _close_job(job)
-        for stream in (popen.stdin, popen.stdout, popen.stderr):
-            stream.close()
+        try:
+            manage.kill_all_now([popen])
+        finally:
+            if job is not None:
+                _close_job(job)
+            for stream in (popen.stdin, popen.stdout, popen.stderr):
+                stream.close()
         raise
 
 
@@ -178,7 +180,7 @@ class SourceProcess:
                 scenario = self._ask(session)
                 if scenario is not None:
                     with self._changing:
-                        if self._ended:
+                        if self._stopping.is_set():
                             break
                         self.scenario = scenario
                         self.stage = 'ready'

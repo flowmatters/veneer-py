@@ -235,6 +235,38 @@ def test_it_fails_before_it_is_tied_to_this_program(monkeypatch, start):
 
 
 @windows_only
+def test_not_ready_once_stopping(monkeypatch, start):
+    p = start()
+    ask, kill = p._ask, source_process.manage.kill_all_now
+    stopper = threading.Thread(target=p.stop)
+
+    def slow_kill(processes):
+        time.sleep(0.5)
+        kill(processes)
+
+    def stop_after_asking(session):
+        scenario = ask(session)
+        if scenario is not None:
+            stopper.start()
+            p._stopping.wait(LIMIT)
+        return scenario
+    monkeypatch.setattr(source_process.manage, 'kill_all_now', slow_kill)
+    monkeypatch.setattr(p, '_ask', stop_after_asking)
+    with pytest.raises(Stopped):
+        wait(p)
+    stopper.join(LIMIT)
+    assert p.stage == 'stopped'
+
+
+@windows_only
+def test_the_cause_can_come_after_the_failure(start):
+    p = start('late-cause')
+    while not any('COULD NOT' in line for line in p.output):
+        time.sleep(0.02)
+    assert p._failure().reason == 'COULD NOT START VENEER Failed to bind to the address'
+
+
+@windows_only
 def test_stop_while_it_is_failing(start):
     p = start('no-server')
     while not any('COULD NOT' in line for line in p.output):
