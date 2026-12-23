@@ -8,6 +8,7 @@ import os
 import sys
 import types
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -71,13 +72,13 @@ def make_install(versions):
 def unreachable(monkeypatch):
     """Makes a folder fail as one on a network drive that has gone away does."""
     def make(folder):
-        stat = os.stat
+        is_file = Path.is_file
 
-        def failing(path, *args, **kwargs):
+        def failing(path):
             if str(path).startswith(str(folder)):
                 raise OSError(errno.EINVAL, 'The specified network name is no longer available', str(path), 64)
-            return stat(path, *args, **kwargs)
-        monkeypatch.setattr(os, 'stat', failing)
+            return is_file(path)
+        monkeypatch.setattr(Path, 'is_file', failing)
     return make
 
 
@@ -121,6 +122,13 @@ def test_scenarios_keep_their_order_and_repeats(tmp_path):
 
 def test_a_scenario_without_a_name_keeps_its_place(tmp_path):
     assert read_project(make_project(tmp_path, scenarios=['', 'Dry', 'Dry'])).scenarios == ['', 'Dry', 'Dry']
+
+
+def test_entries_without_a_name_element(tmp_path):
+    info = read_project(make_project(tmp_path, raw_xml=(
+        '<ProjectMetadata><Scenarios><ScenarioMetadata/><ScenarioMetadata><Name>Dry</Name></ScenarioMetadata></Scenarios>'
+        '<Plugins><PluginMetadata/></Plugins></ProjectMetadata>')))
+    assert (info.scenarios, info.plugins) == (['', 'Dry'], [])
 
 
 def test_a_name_keeps_its_spaces(tmp_path):

@@ -115,7 +115,7 @@ def read_project(path) -> ProjectInfo:
     except (zipfile.BadZipFile, NotImplementedError, UnicodeDecodeError) as e:
         raise NotAProject('%s isn\'t a Source project, or is damaged' % path) from e
     except OSError as e:
-        raise NotAProject('%s can\'t be read. Another program may be using it' % path) from e
+        raise NotAProject('%s can\'t be read. Another program may be using it, or its drive may not be available' % path) from e
 
     # The history also holds the names of the people who saved the project, so keep only versions
     saves = [normalise_version(v) for v in _SAVED_WITH.findall(history.decode('utf-8', errors='replace'))]
