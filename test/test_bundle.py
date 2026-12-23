@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -1980,6 +1981,96 @@ def test_a_failure_while_zipping_leaves_nothing(stub, tmp_path, monkeypatch):
     with pytest.raises(BundleError, match='disk full'):
         write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert [p.name for p in tmp_path.iterdir()] == ['m.zip'] and (tmp_path/'m.zip').read_bytes() == b'old'
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """Files that can't be deleted, by name, with how many more attempts to delete each will fail."""
+    names = {}
+    unlink = os.unlink
+
+    def refuse_held(path, *args, **kwargs):
+        name = os.path.basename(path)
+        if names.get(name, 0) > 0:
+            names[name] -= 1
+            raise PermissionError(13, 'in use', str(path))
+        unlink(path, *args, **kwargs)
+    monkeypatch.setattr(os, 'unlink', refuse_held)
+    monkeypatch.setattr(time, 'sleep', lambda seconds: None)
+    return names
+
+
+def _files(folder):
+    return [p.name for p in folder.rglob('*') if p.is_file()]
+
+
+def _is_warned_of(caplog, *paths):
+    message, = [r.getMessage() for r in caplog.records if r.name == 'veneer.bundle' and r.levelname == 'WARNING']
+    return 'Could not delete' in message and '\n' not in message and all(str(p) in message for p in paths)
+
+
+def test_nothing_is_left_after_an_export(stub, tmp_path, temp_folders, caplog):
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert _files(tmp_path) == ['m.zip'] and not list(temp_folders.iterdir())
+    assert not caplog.records
+
+
+def test_a_finished_zip_is_returned_if_a_temporary_file_is_held(stub, tmp_path, temp_folders, held, caplog):
+    held['network.json'] = 1000
+    assert write_bundle(stub, tmp_path/'m.zip', 'Mini') == tmp_path/'m.zip'
+    assert zipfile.ZipFile(tmp_path/'m.zip').testzip() is None
+    assert _files(temp_folders) == ['network.json']          # everything else is deleted
+    assert _is_warned_of(caplog, *temp_folders.iterdir())
+
+
+@pytest.mark.parametrize('failure', [BundleError('private text'), ValueError('unexpected'), KeyboardInterrupt()])
+def test_a_failure_is_reported_as_it_is_if_a_temporary_file_is_held(
+        stub, tmp_path, temp_folders, held, caplog, monkeypatch, failure):
+    def fail(*args):
+        raise failure
+    monkeypatch.setattr(veneer.bundle, '_checked_contents', fail)
+    held['network.json'] = 1000
+    with pytest.raises(type(failure)) as e:
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert e.value is failure
+    assert _files(tmp_path) == [] and _files(temp_folders) == ['network.json']
+    assert _is_warned_of(caplog, *temp_folders.iterdir())
+
+
+def test_why_a_zip_was_not_written_is_reported_if_the_part_is_held(
+        stub, tmp_path, temp_folders, held, caplog, monkeypatch):
+    def disk_full(*args, **kwargs):
+        raise OSError('disk full')
+    monkeypatch.setattr(zipfile.ZipFile, 'write', disk_full)
+    held.update({'m.zip.part': 1000, 'network.json': 1000})
+    with pytest.raises(BundleError, match='disk full'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert _files(temp_folders) == ['network.json']
+    assert _is_warned_of(caplog, tmp_path/'m.zip.part', *temp_folders.iterdir())
+
+
+def test_a_file_held_for_a_moment_is_deleted(stub, tmp_path, temp_folders, held, caplog):
+    held['network.json'] = 1
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(temp_folders.iterdir()) and not caplog.records
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='only Windows keeps an open file from being deleted')
+def test_a_finished_zip_is_returned_if_a_temporary_file_is_open(stub, tmp_path, temp_folders, caplog, monkeypatch):
+    opened = []
+    replace = os.replace
+
+    def open_one(*args):
+        opened.append(open(next(temp_folders.rglob('network.json'))))
+        replace(*args)
+    monkeypatch.setattr(os, 'replace', open_one)
+    try:
+        assert write_bundle(stub, tmp_path/'m.zip', 'Mini') == tmp_path/'m.zip'
+        assert _files(temp_folders) == ['network.json']
+    finally:
+        for f in opened:
+            f.close()
+    assert _is_warned_of(caplog, *temp_folders.iterdir())
 
 
 def test_the_temporary_folder_is_removed(stub, tmp_path, temp_folders):
