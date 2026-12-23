@@ -1,18 +1,25 @@
 '''
-Read Source project files and find installs of Source, without starting Source.
+Read Source project files, find installs of Source, and merge one with Veneer in a temporary
+copy, without starting Source.
 
     info = read_project('Example.rsproj')       # the version it was saved in, its scenarios and plugins
     installs = find_installs()                  # the copies of Source on this computer
+    copy = make_merged_copy(installs[0].path, veneer_folder, folder_for_copies)
+    ...                                         # run copy.exe, Veneer's command line program
+    copy.close()                                # delete it
 '''
 import os
 import re
+import shutil
 import stat
 import sys
+import time
+import uuid
 import zipfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from xml.etree import ElementTree
 
 OLDEST_VERSION = (5, 0)     # find_installs and scan_folder leave out anything older
@@ -24,6 +31,14 @@ _VENEER = 'FlowMatters.Source.Veneer'
 
 class NotAProject(ValueError):
     '''The file isn't a Source project, or can't be read. The message says which.'''
+
+
+class NotEnoughSpace(OSError):
+    '''The drive has too little free space for a merged copy.'''
+
+
+class Stopped(RuntimeError):
+    '''The caller asked for this to stop.'''
 
 
 @dataclass(frozen=True)
@@ -38,6 +53,27 @@ class ProjectInfo:
 class SourceInstall:
     path: Path
     version: str
+
+
+@dataclass
+class MergedCopy:
+    '''A temporary copy of Source merged with Veneer. While it is open, no other program clears it up.'''
+    path: Path
+    exe: Path                   # Veneer's command line program
+    _lock: Any = field(default=None, repr=False)
+
+    def close(self) -> None:
+        '''
+        Delete the copy. Files still in use are left for remove_leftover_copies. Safe to call twice.
+        '''
+        lock, self._lock = self._lock, None
+        if lock is None:
+            return
+        for attempt in range(5):    # a file can stay in use briefly after its program ends
+            if _remove(self.path):
+                break
+            time.sleep(0.2)
+        _release(lock, self.path)
 
 
 def normalise_version(raw: Optional[str]) -> Optional[str]:
@@ -252,3 +288,148 @@ def _is_link(path) -> bool:
         return False
     return stat.S_ISLNK(details.st_mode) or (
         getattr(details, 'st_reparse_tag', 0) == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', -1))
+
+
+def make_merged_copy(source_dir, veneer_dir, root, min_free=10**9, cancelled=lambda: False) -> MergedCopy:
+    '''
+    Merge an install of Source with a Veneer, in a new folder in root. Windows only.
+
+    Source's files win where both have one, except that Veneer's own files in Source's folder are
+    left out. Source's subfolders are linked to, not copied, where possible. Neither folder is changed.
+
+    min_free: the free space needed, in bytes. Raises NotEnoughSpace if there is less.
+    cancelled: asked before copying each file. If it returns True, this removes what it has made
+    and raises Stopped.
+    '''
+    source, veneer, root = [Path(os.path.abspath(str(p))) for p in (source_dir, veneer_dir, root)]
+    root.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(str(root)).free < min_free:
+        raise NotEnoughSpace('There is less than %.1f GB free on the drive of %s' % (min_free / 1e9, root))
+
+    def copy_file(a, b):
+        if cancelled():
+            raise Stopped('Stopped while copying Source')
+        shutil.copyfile(str(a), str(b))     # the contents only: not, for example, the mark of a downloaded file
+
+    path = root / uuid.uuid4().hex
+    lock = open(str(_lock_path(path)), 'w')
+    copy = MergedCopy(path, path / (_VENEER + 'Cmd.exe'), lock)
+    try:
+        _take(lock)
+        _copy_tree(veneer, path, copy_file)
+        for item in sorted(source.iterdir()):
+            target = path / item.name
+            if not item.is_dir():
+                if item.suffix.lower() != '.pdb' and not item.name.lower().startswith(_VENEER.lower()):
+                    copy_file(item, target)
+                continue
+            if target.exists():
+                if not _has_all_files_of(item, target):
+                    _copy_tree(item, target, copy_file)
+                    continue
+                _remove(target)
+            if not _link(item, target):
+                _copy_tree(item, target, copy_file)
+    except BaseException:
+        copy.close()
+        raise
+    return copy
+
+
+def remove_leftover_copies(root) -> int:
+    '''Delete the merged copies in root that no program has open. Returns how many were removed.'''
+    root = Path(os.path.abspath(str(root)))
+    removed = 0
+    for lock_path in sorted(root.glob('*.lock')):
+        path = lock_path.with_suffix('')
+        try:
+            lock = open(str(lock_path), 'r+')
+        except OSError:
+            continue
+        try:
+            _take(lock)
+        except OSError:             # in use
+            lock.close()
+            continue
+        existed = path.exists()
+        _remove(path)
+        _release(lock, path)
+        removed += existed and not path.exists()
+
+    # Without a lock, a copy may be one whose lock was deleted. Leave recent ones alone
+    for path in sorted(root.glob('*')):
+        if (re.match('[0-9a-f]{32}$', path.name) and path.is_dir() and not _lock_path(path).exists()
+                and time.time() - path.stat().st_mtime > 86400):
+            removed += _remove(path)
+    return removed
+
+
+def _lock_path(path):
+    return path.with_name(path.name + '.lock')
+
+
+def _take(lock):
+    '''Lock an open file until it is closed or this program ends, however it ends.'''
+    import msvcrt
+    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+def _release(lock, path):
+    '''Give up the lock of a merged copy, and delete its file if nothing is left of the copy.'''
+    lock.close()
+    if not path.exists():
+        try:
+            os.unlink(str(_lock_path(path)))
+        except OSError:
+            pass
+
+
+def _copy_tree(source, target, copy_file):
+    '''Copy the files in a folder, at any depth, into another that may exist, replacing files there.'''
+    target.mkdir(exist_ok=True)
+    for item in sorted(source.iterdir()):
+        if item.is_dir():
+            _copy_tree(item, target / item.name, copy_file)
+        else:
+            copy_file(item, target / item.name)
+
+
+def _has_all_files_of(folder, other):
+    return all((folder / p.relative_to(other)).exists() for p in other.rglob('*') if p.is_file())
+
+
+def _link(source, link) -> bool:
+    '''Make a junction, which needs no administrator rights. Returns whether it can be used.'''
+    import _winapi
+    try:
+        _winapi.CreateJunction(str(source), str(link))
+        os.listdir(str(link))       # one to a network folder can be made, but not used
+        return True
+    except OSError:
+        _remove(link)
+        return False
+
+
+def _remove(path) -> bool:
+    '''
+    Delete a file or folder, but never what a link in it leads to. Leaves files that are in use, and
+    returns whether everything was deleted.
+    '''
+    path = str(path)
+    if not os.path.lexists(path):
+        return True
+    try:
+        if _is_link(path):
+            # A junction, or a symbolic link to a folder, is removed as a folder
+            is_folder = os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY
+            (os.rmdir if is_folder else os.unlink)(path)
+            return True
+        if not os.path.isdir(path):
+            os.unlink(path)
+            return True
+        if all([_remove(os.path.join(path, name)) for name in os.listdir(path)]):
+            os.rmdir(path)
+            return True
+    except OSError:
+        pass
+    return False
