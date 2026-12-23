@@ -5,10 +5,12 @@ built from those answers by veneer-py's own tabulation code, so that how values 
 with model elements is tested too.
 '''
 import ast
+import errno
 import gzip
 import hashlib
 import io
 import json
+import logging
 import os
 import pickle
 import re
@@ -27,13 +29,16 @@ import pytest
 import veneer
 import veneer.bundle
 import veneer.bundle_scripts
-import veneer.manage
 from veneer.bundle import BundleError, BundleExtractor, main
+from veneer.general import VeneerHTTPError
 from veneer.server_side import VeneerNetworkElementActions
+from veneer.source_process import SourceStartError
 from veneer.utils import simplify_response
 
 RAIN = 'rain'
 DEFAULT = 'Default Input Set'
+# How dates are asked for: a format alone would use the calendar of the computer's locale
+INVARIANT = '.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)'
 
 
 def _response(value):
@@ -49,8 +54,8 @@ def _safe(name):
 
 # Methods that scripts call only to look something up
 LOOKUPS = {'append', 'endswith', 'insert', 'join', 'replace', 'splitlines', 'startswith', 'strip',
-           'Exists', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetTimeSpan', 'GetType',
-           'GetUsedTimeSeries', 'GetValue', 'SmallerTimeStep'}
+           'Exists', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetName', 'GetRSScenarios',
+           'GetTimeSpan', 'GetType', 'GetUsedTimeSeries', 'GetValue', 'SmallerTimeStep'}
 
 
 def _changes_the_project(script):
@@ -185,12 +190,12 @@ class StubModel:
     def get(self, expression):
         config = 'scenario.CurrentConfiguration.'
         return {
-            'scenario.Name': 'Scenario 1',
+            'scenario.Name': self.stub.scenario,
             config + 'GetType().FullName': self.stub.analysis[0],
             config + 'Name': self.stub.analysis[1],
             'scenario.Network.DefaultInputSet.Name': self.stub.input_sets[0],
-            config + 'StartDate.ToString("yyyy-MM-dd")': '2007-01-01',
-            config + 'EndDate.ToString("yyyy-MM-dd")': self.stub.end_date,
+            config + 'StartDate' + INVARIANT: '2007-01-01',
+            config + 'EndDate' + INVARIANT: self.stub.end_date,
             config + 'TimeStep.Name': 'Daily',
             config + 'TimeStep.GetTimeSpan().TotalSeconds': self.stub.timestep_seconds,
         }[expression]
@@ -221,6 +226,8 @@ class StubModel:
                              for prop, names in row.functions.items() for name in names.split(',')]
             # The last item tells apart time series, or functions, of one name
             result = _response([u if len(u) == 8 else u + [u[5]] for u in uses])
+        elif 'GetRSScenarios' in script:
+            result = _response(self.stub.scenarios)
         elif 'CatchmentsConfiguration' in script:
             result = _response([self.stub.runoff_at_end, self.stub.other_routing])
         elif 'UnaccountedDifferenceMode' in script:
@@ -256,6 +263,8 @@ class StubVeneer:
                             'from_node': '/network/nodes/0', 'to_node': '/network/nodes/1'}}] + [
             {'id': '/network/catchments/%s' % name, 'type': 'Feature', 'geometry': None,
              'properties': {'name': name, 'feature_type': 'catchment'}} for name in ('A', 'B')]}
+        self.scenario = 'Scenario 1'      # the one that is open
+        self.scenarios = ['Scenario 1']
         self.input_sets = [DEFAULT]
         self.selected = DEFAULT
         self.sets_without_data = []
@@ -450,6 +459,15 @@ def write_bundle(stub, *args, **options):
         return veneer.bundle.write_bundle(stub, *args, **options)
     finally:
         assert options or stub.events == []       # changes are made only if asked for
+
+
+def warnings_of(folder):
+    '''The items of the export's warnings, by code.'''
+    warnings = json.loads((folder/'run_config.json').read_text())['warnings']
+    for w in warnings:
+        assert set(w) == {'code', 'message', 'items'} and w['message'] == veneer.bundle.WARNINGS[w['code']]
+    assert len({w['code'] for w in warnings}) == len(warnings)
+    return {w['code']: w['items'] for w in warnings}
 
 
 def read(folder, name, **kwargs):
@@ -711,7 +729,7 @@ def test_observations_on_a_gauge_are_left_out_with_a_warning(stub, tmp_path, cap
         extract(stub, tmp_path)
     message, = [r.getMessage() for r in caplog.records]
     assert 'Weir' in message and 'flows/obs' in message and 'not exported' in message
-    assert (tmp_path/'run_config.json').exists()
+    assert warnings_of(tmp_path) == {'gauge_observations': ['Weir']}
 
 
 def test_a_gauge_without_observations_needs_no_warning(stub, tmp_path, caplog):
@@ -863,6 +881,7 @@ def test_the_topmost_input_set_supplies_the_series(stub, tmp_path, caplog, witho
     assert len(messages) == (1 if ignored else 0)
     assert all('rain' in m and 'for input set%s %s,' % ('s' if len(ignored) > 1 else '', ', '.join(ignored)) in m
                and 'ignores' in m and DEFAULT in m for m in messages)
+    assert warnings_of(tmp_path) == ({'ignored_input_set_data': ['rain']} if ignored else {})
 
 
 def test_a_topmost_input_set_without_data_stops_the_export(stub, tmp_path):
@@ -1126,7 +1145,7 @@ def test_run_config(stub, tmp_path):
     assert json.loads((tmp_path/'run_config.json').read_text()) == {
         'scenario': 'Scenario 1', 'input_set': 'Default Input Set', 'analysis_type': stub.analysis[0],
         'start_date': '2007-01-01', 'end_date': '2007-01-03',
-        'time_step': 'Daily', 'timestep_seconds': 86400}
+        'time_step': 'Daily', 'timestep_seconds': 86400, 'warnings': []}
 
 
 @pytest.mark.parametrize('query', ['tabulate_input_values', 'tabulate_inputs', 'get_functions'])
@@ -1188,7 +1207,23 @@ def test_uses_left_by_replaced_models_are_not_exported_with_a_warning(stub, tmp_
     assert '200 uses of time series rain/rain' in messages[0]
     assert 'pet of unit 0, pet of unit 1, pet of unit 2, ...' in messages[0] and 'unit 3' not in messages[0]
     assert '1 use of function $f' in messages[1] and 'k of old model' in messages[1]
-    assert (tmp_path/'run_config.json').exists()
+    assert warnings_of(tmp_path) == {'leftovers': ['rain/rain', '$f']}
+
+
+def test_uses_that_an_unrecognised_plugin_might_have_are_left_out_with_a_warning(stub, tmp_path, caplog):
+    stub.start_changes = [['plugin', 'Example.Totaliser', 'Example.Plugin']]
+    stub.other_uses = [
+        ['time series', 'unsure', -1, 'old model', 'pet', 'rain/rain', True],
+        ['time series', 'plugin', -1, 'Example.Totaliser', 'Demand', 'rain/demand', True],
+        ['function', 'plugin', -1, 'Example.Totaliser', 'Factor', '$f', True]]
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 4 and all('not exported' in m for m in messages[1:])
+    assert 'pet of old model' in messages[1] and 'might use' in messages[1]
+    assert warnings_of(tmp_path) == {
+        'unrecognised_plugins': ['Example.Totaliser (Example.Plugin)'], 'possible_leftovers': ['rain/rain'],
+        'plugin_inputs': ['rain/demand', '$f']}
 
 
 def test_leftovers_do_not_hide_other_problems(stub, tmp_path):
@@ -1212,12 +1247,18 @@ class SourceObject:
         self.type_name = type_name or self.type_name
         self.__dict__.update(attributes)
 
+    @property
+    def plugin(self):
+        '''The name of the assembly its type is from.'''
+        return self.type_name.split('.')[0]
+
     interfaces = ()
     base_type = None
 
     def GetType(self):
         return SourceObject(FullName=self.type_name, BaseType=self.base_type,
-                            GetInterfaces=lambda: [SourceObject(Name=n) for n in self.interfaces])
+                            GetInterfaces=lambda: [SourceObject(Name=n) for n in self.interfaces],
+                            Assembly=SourceObject(GetName=lambda: SourceObject(Name=self.plugin)))
 
 
 class Runoff(SourceObject):
@@ -1345,13 +1386,34 @@ def _change(*path):
     lambda s: s.catchment.CatchmentModels.append(SourceObject('Plugin.CatchmentModel')),
     lambda s: s.link.PluginDataModels.append(SourceObject('Plugin.LinkData')),
     lambda s: s.link.GroundWaterModels.append(SourceObject('Plugin.Groundwater')),
-    lambda s: setattr(s.nodes[1].NodeModel, 'ForecastModel', SourceObject('Plugin.Forecast')),
-    lambda s: s.plugins.append(SourceObject('Plugin.ScenarioData'))])
+    lambda s: setattr(s.nodes[1].NodeModel, 'ForecastModel', SourceObject('Plugin.Forecast'))])
 @pytest.mark.parametrize('model', [Runoff, Routing])
 def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, monkeypatch, change, model):
     change(scenario)
     kind, _, name = scenario.owner(model(), monkeypatch, 'A - Forest:Rain')
     assert kind == 'other' and 'A - Forest:Rain' in name and 'Plugin.' in name
+
+
+@pytest.mark.parametrize('model', [Runoff, Routing])
+def test_a_model_that_only_a_plugin_of_the_scenario_could_hold_is_not_a_problem(scenario, monkeypatch, model):
+    scenario.plugins.append(SourceObject('Plugin.ScenarioData'))
+    assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain') == ['unsure', -1, 'A - Forest:Rain']
+    scenario.link.PluginDataModels.append(SourceObject('Plugin.LinkData'))
+    kind, _, name = scenario.owner(model(), monkeypatch, 'A - Forest:Rain')
+    assert kind == 'other' and 'Plugin.LinkData' in name
+
+
+def test_what_belongs_to_a_plugin_of_the_scenario_is_told_apart(scenario, monkeypatch):
+    data = SourceObject('Plugin.ScenarioData')
+    scenario.plugins.append(data)
+    part = SourceObject('Plugin.Part')
+    assert scenario.owner(data, monkeypatch, 'Data')[0] == scenario.owner(part, monkeypatch, 'Part')[0] == 'plugin'
+    assert scenario.owner(SourceObject('Another.Part'), monkeypatch)[0] == 'other'
+    assert scenario.owner(scenario.nodes[0], monkeypatch)[0] == 'other'
+    # The part could be of the node's model instead
+    scenario.nodes[0].NodeModel = NodeModel('Plugin.Weir')
+    assert scenario.owner(data, monkeypatch, 'Data')[0] == 'plugin'
+    assert scenario.owner(part, monkeypatch, 'Part')[0] == 'other'
 
 
 @pytest.mark.parametrize('name', [
@@ -1385,7 +1447,6 @@ def test_a_runoff_model_a_generation_model_uses_is_not_called_replaced(scenario,
     (['missing', 'Base', 0], ['input set Base', 'which Dry inherits from', "file can't be found"]),
     (['snapshot', '', 0], ['snapshot']),
     (['operations', '', 0], ['operations']),
-    (['plugin', 'Example.Plugin', 0], ['Example.Plugin', 'remove', 'without that plugin']),
     (['catchment', 'Upper', 'Example.Model'], ['catchment Upper', 'Example.Model', 'flow', 'remove']),
     (['link', 'Reach 1', 'Example.Model'], ['link Reach 1', 'Example.Model', 'plugin', 'remove']),
     (['groundwater', 'Reach 1', 'Some.LinkFlux'], ['link Reach 1', 'groundwater', 'Some.LinkFlux', 'flow', 'remove'])])
@@ -1394,6 +1455,23 @@ def test_changes_source_makes_when_a_run_starts_stop_the_export(stub, tmp_path, 
     with pytest.raises(BundleError) as e:
         extract(stub, tmp_path)
     assert all(w.lower() in str(e.value).lower() for w in words), str(e.value)
+
+
+def test_unrecognised_plugins_give_a_warning(stub, tmp_path, caplog):
+    stub.start_changes = [['plugin', 'Example.Totaliser', 'Example.Plugin']]*3 + [['plugin', 'Other.Model', 'Other']]
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    message, = [r.getMessage() for r in caplog.records]
+    names = ['Example.Totaliser (Example.Plugin)', 'Other.Model (Other)']
+    assert all(message.count(n) == 1 for n in names) and 'the flows in Ockwa may differ from Source' in message
+    assert warnings_of(tmp_path) == {'unrecognised_plugins': names}
+    assert (tmp_path/'input_series.csv.gz').exists()
+
+
+def test_a_plugin_does_not_hide_a_change_with_a_known_effect(stub, tmp_path):
+    stub.start_changes = [['plugin', 'Example.Totaliser', 'Example.Plugin'], ['link', 'Reach 1', 'Example.Model']]
+    with pytest.raises(BundleError, match='link Reach 1'):
+        extract(stub, tmp_path)
 
 
 def test_every_change_at_the_start_of_a_run_is_reported(stub, tmp_path):
@@ -1464,6 +1542,7 @@ def test_series_matched_by_position_to_another_name_give_a_warning(stub, tmp_pat
     record, = [r for r in caplog.records if r.name == 'veneer.bundle']
     assert record.levelname == 'WARNING' and 'rain' in record.getMessage() and '2 ' in record.getMessage()
     assert 'If ' in record.getMessage() and 'check' in record.getMessage()
+    assert warnings_of(tmp_path) == {'matched_by_position': ['rain']}
 
 
 @pytest.mark.parametrize('answer, words', [
@@ -1670,11 +1749,13 @@ def test_any_plugin_model_that_is_not_of_source_itself_is_found():
     sets = {'Dry': ([], False, None, False)}
     # Not only those with a method that a run calls: another could still act, eg on an event
     unknown = [SourceObject('Example.Acts', interfaces=['IPluginRunStart`1']), SourceObject('Example.Other')]
-    assert _start_changes(sets, 'Dry', plugins=unknown) == [['plugin', 'Example.Acts', 0], ['plugin', 'Example.Other', 0]]
-    # The last two names are from before Source 6
+    assert _start_changes(sets, 'Dry', plugins=unknown) == [
+        ['plugin', 'Example.Acts', 'Example'], ['plugin', 'Example.Other', 'Example']]
+    # The last is a plugin that comes with Source, and the two before it are names from before Source 6
     own = [SourceObject(name, interfaces=['IPluginStep`1']) for name in SOURCE_PLUGIN_MODELS[2:] + [
         'RiverSystem.Metadata.RunLog.RunLogCollector',
-        'RiverSystem.Operations.TabularColumnFormatting.OperationsDynamicRecorderSet']]
+        'RiverSystem.Operations.TabularColumnFormatting.OperationsDynamicRecorderSet',
+        'RiverSystem.Plugins.ConstituentTotaliser.ConstituentTotaliser']]
     assert _start_changes(sets, 'Dry', plugins=own) == []
 
 
@@ -1705,7 +1786,7 @@ def test_only_a_groundwater_model_that_a_run_uses_is_found():
 
 def test_elements_with_the_same_kind_of_model_are_listed_together(stub, tmp_path):
     stub.start_changes = [['catchment', c, 'Example.Model'] for c in ('Upper', 'Lower')] + [
-        ['groundwater', 'Reach 1', 'Example.Flux'], ['plugin', 'Example.Plugin', 0]]
+        ['groundwater', 'Reach 1', 'Example.Flux'], ['plugin', 'Example.Plugin', 'Example']]
     with pytest.raises(BundleError, match='catchments Upper, Lower .*Example.Model.*link Reach 1.*Example.Flux'):
         extract(stub, tmp_path)
 
@@ -2011,6 +2092,7 @@ def test_any_other_analysis_type_is_exported_with_a_warning(stub, tmp_path, capl
         extract(stub, tmp_path)
     message, = [r.getMessage() for r in caplog.records]
     assert 'Run with warm up' in message and 'single' in message
+    assert warnings_of(tmp_path) == {'not_a_single_run': ['Run with warm up']}
     assert json.loads((tmp_path/'run_config.json').read_text())['analysis_type'] == stub.analysis[0]
 
 
@@ -2080,21 +2162,183 @@ def test_no_zip_is_left_after_a_failure(stub, tmp_path):
     assert not list(tmp_path.glob('*.zip*'))
 
 
+def _old_zip(path):
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('old', 'old')
+
+
+def _project(path, *scenarios):
+    '''A project file, as far as veneer-py reads one.'''
+    names = ''.join('<ScenarioMetadata><Name>%s</Name></ScenarioMetadata>' % n for n in scenarios)
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('project.fdb', '')
+        z.writestr('ProjectMetadata.xml', '<ProjectMetadata><Scenarios>%s</Scenarios></ProjectMetadata>' % names)
+
+
+def test_an_existing_zip_is_replaced(stub, tmp_path):
+    _old_zip(tmp_path/'m.zip')
+    assert 'manifest.json' in zipfile.ZipFile(write_bundle(stub, tmp_path/'m.zip', 'Mini')).namelist()
+
+
+@pytest.mark.parametrize('make', [
+    _project, lambda path: path.write_text('text'), lambda path: path.write_text(''), lambda path: path.mkdir()])
+def test_anything_else_that_exists_is_not_replaced(stub, tmp_path, make):
+    out = tmp_path/'m.zip'; make(out)
+    before = None if out.is_dir() else out.read_bytes()
+    with pytest.raises(BundleError, match="m.zip exists and isn't a zip file"):
+        write_bundle(stub, out, 'Mini')
+    assert out.is_dir() if before is None else out.read_bytes() == before
+    assert stub.series_requests == [] and [p.name for p in tmp_path.iterdir()] == ['m.zip']
+
+
+def _other_paths(folder, monkeypatch):
+    '''Other ways to write the path of Mini.rsproj in this folder.'''
+    monkeypatch.chdir(folder)
+    os.link(folder/'Mini.rsproj', folder/'link.zip')
+    (folder/'below').mkdir()
+    paths = ['Mini.rsproj', folder/'below'/'..'/'Mini.rsproj', folder/'link.zip']
+    return paths + [str(folder/'MINI.RSPROJ')] if sys.platform == 'win32' else paths
+
+
+def test_the_project_is_never_replaced(stub, tmp_path, monkeypatch):
+    project = tmp_path/'Mini.rsproj'
+    _project(project); before = project.read_bytes()
+    stub.project = str(project)
+    for out in [project] + _other_paths(tmp_path, monkeypatch):
+        with pytest.raises(BundleError, match='is the project being exported'):
+            write_bundle(stub, out, 'Mini')
+    assert project.read_bytes() == before and stub.series_requests == []
+
+
+def test_a_project_that_is_not_on_the_disk_is_not_written_to(stub, tmp_path):
+    stub.project = str(tmp_path/'Mini.rsproj')
+    with pytest.raises(BundleError, match='is the project being exported'):
+        write_bundle(stub, tmp_path/'below'/'..'/'Mini.rsproj', 'Mini')
+
+
+def test_another_file_named_part_is_left_alone(stub, tmp_path):
+    (tmp_path/'m.zip.part').write_text('mine')
+    write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert (tmp_path/'m.zip.part').read_text() == 'mine' and len(list(tmp_path.iterdir())) == 2
+
+
+def test_two_exports_to_one_place_do_not_share_a_file(stub, tmp_path, monkeypatch):
+    parts = []
+    replace = os.replace
+    monkeypatch.setattr(os, 'replace', lambda part, out: parts.append(Path(part)) or replace(part, out))
+    for _ in range(2):
+        write_bundle(stub, tmp_path/'Example.zip', 'Mini')
+    assert parts[0] != parts[1] and all(p.parent == tmp_path and p.suffix == '.part' for p in parts)
+    assert all(len(p.name) == len('Example.zip.part') for p in parts)
+
+
+@pytest.mark.parametrize('method', ['write_json', 'write_csv', 'writeable'])
+def test_a_full_drive_for_temporary_files_is_reported(stub, tmp_path, temp_folders, monkeypatch, method):
+    def full(*args):
+        raise OSError(errno.ENOSPC, 'No space left on device', 'C:\\Users\\someone\\x.json')
+    monkeypatch.setattr(BundleExtractor, method, full)
+    with pytest.raises(BundleError, match="isn't enough free space for the export's temporary files") as e:
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    # A cause would say that the zip can't be written
+    assert 'someone' not in str(e.value) and e.value.__cause__ is None
+    assert not list(tmp_path.iterdir()) and not list(temp_folders.iterdir())
+
+
+def test_a_failure_to_write_a_json_file_is_not_lost(stub, tmp_path, temp_folders, monkeypatch):
+    class Full(io.StringIO):
+        def close(self):
+            if not self.closed:
+                super().close()
+                raise OSError(errno.ENOSPC, 'No space left on device')
+    monkeypatch.setattr(BundleExtractor, 'writeable', lambda self, name: Full())
+    with pytest.raises(BundleError, match="isn't enough free space"):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+# --- Warnings in the bundle
+
+
+def _warnings_in(out):
+    with zipfile.ZipFile(out) as z:
+        return json.loads(z.read('run_config.json'))['warnings']
+
+
+def test_warnings_are_always_in_the_bundle(stub, tmp_path):
+    assert _warnings_in(write_bundle(stub, tmp_path/'m.zip', 'Mini')) == []
+    stub.gauges = [[2, 'Weir', 'False']]
+    stub.other_uses = [_gauge_use(2, 'Weir'), _gauge_use(2, 'Weir', used='flows/other')]
+    warning, = _warnings_in(write_bundle(stub, tmp_path/'m.zip', 'Mini', with_results=True))
+    assert warning == {'code': 'gauge_observations', 'message': veneer.bundle.WARNINGS['gauge_observations'],
+                       'items': ['Weir']}
+
+
+def test_every_warning_is_described():
+    readme = (Path(__file__).parents[1] / 'README.md').read_text(encoding='utf-8')
+    for code, message in veneer.bundle.WARNINGS.items():
+        assert re.fullmatch('[a-z]+(_[a-z]+)*', code) and message.endswith('.') and '`%s`' % code in readme
+
+
+@pytest.mark.parametrize('name, item', [
+    ('C:\\Users\\STUB_USER\\rain.csv', 'rain.csv'), ('D:/data/rain.csv', 'rain.csv'), ('files/rain', 'files/rain'),
+    ('C_Users_STUB_USER_rain_csv', '(a name with a file path in it)')])
+def test_warnings_hold_no_private_text(stub, tmp_path, name, item):
+    stub.other_uses = [_leftover('old model', 'pet', name)]
+    warning, = _warnings_in(write_bundle(stub, tmp_path/'m.zip', 'Mini'))
+    assert warning['code'] == 'leftovers' and warning['items'] == [item]
+
+
+# --- What messages leave out
+
+
+FAULT = {'Message': 'Exception has been thrown', 'StackTrace': '   at Some.Method() in D:\\build\\Some.cs:line 3',
+         'InnerException': {'Message': "Could not find file 'C:\\Users\\some one\\My data\\rain.csv'.",
+                            'StackTrace': '   at Other.Method()'}}
+
+
+@pytest.mark.parametrize('error, says', [
+    (Exception(FAULT), "Exception has been thrown: Could not find file 'rain.csv'."),
+    (VeneerHTTPError(500, 'http://localhost:9876/network', json.dumps(FAULT)),
+     "Exception has been thrown: Could not find file 'rain.csv'."),
+    (VeneerHTTPError(500, 'http://localhost:9876/runs', json.dumps(
+        {'Message': 'The run failed', 'StackTrace': None, 'Log': ['Starting', 'No file D:\\data\\inflow.csv']})),
+     'The run failed (Starting; No file inflow.csv)'),
+    (Exception({'Message': None, 'ExceptionType': 'Some.Fault', 'StackTrace': '   at C:\\build'}), 'Some.Fault'),
+    (Exception('It failed\n   at Some.Method()\n   at Other.Method()'), 'It failed'),
+    (OSError(2, 'No such file', 'C:\\Users\\some one\\rain.csv'), "[Errno 2] No such file: 'rain.csv'"),
+    (Exception('Can\'t open \\\\server\\share\\data\\rain.csv'), "Can't open rain.csv"),
+    (Exception('No reply from http://localhost:9876/network'), 'No reply from http://localhost:9876/network')])
+def test_messages_have_no_stack_trace_or_folder(stub, tmp_path, monkeypatch, caplog, error, says):
+    def fail(url):
+        raise error
+    monkeypatch.setattr(stub, 'retrieve_json', fail)
+    with caplog.at_level('DEBUG', logger='veneer.bundle'), pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    assert str(e.value) == 'network failed: ' + says and e.value.__cause__ is error
+    assert any(r.levelname == 'DEBUG' and r.exc_info and r.exc_info[1] is error for r in caplog.records)
+
+
+def test_a_zip_that_cannot_be_written_is_named_without_its_folder(stub, tmp_path):
+    with pytest.raises(BundleError, match='Could not write m.zip: ') as e:
+        write_bundle(stub, tmp_path/'nowhere'/'m.zip', 'Mini')
+    assert 'nowhere' not in str(e.value)
+
+
 def test_an_existing_zip_survives_a_failed_export(stub, tmp_path):
-    (tmp_path/'m.zip').write_bytes(b'old'); stub.fail('tabulate_inputs')
+    _old_zip(tmp_path/'m.zip'); stub.fail('tabulate_inputs')
     with pytest.raises(BundleError):
         write_bundle(stub, tmp_path/'m.zip', 'Mini')
-    assert (tmp_path/'m.zip').read_bytes() == b'old'
+    assert zipfile.ZipFile(tmp_path/'m.zip').namelist() == ['old']
 
 
 def test_a_failure_while_zipping_leaves_nothing(stub, tmp_path, monkeypatch):
     def disk_full(*args, **kwargs):
         raise OSError('disk full')
-    (tmp_path/'m.zip').write_bytes(b'old')
+    _old_zip(tmp_path/'m.zip')
     monkeypatch.setattr(zipfile.ZipFile, 'write', disk_full)
     with pytest.raises(BundleError, match='disk full'):
         write_bundle(stub, tmp_path/'m.zip', 'Mini')
-    assert [p.name for p in tmp_path.iterdir()] == ['m.zip'] and (tmp_path/'m.zip').read_bytes() == b'old'
+    assert [p.name for p in tmp_path.iterdir()] == ['m.zip']
+    assert zipfile.ZipFile(tmp_path/'m.zip').namelist() == ['old']
 
 
 @pytest.fixture
@@ -2104,7 +2348,7 @@ def held(monkeypatch):
     unlink = os.unlink
 
     def refuse_held(path, *args, **kwargs):
-        name = os.path.basename(path)
+        name = '.part' if str(path).endswith('.part') else os.path.basename(path)
         if names.get(name, 0) > 0:
             names[name] -= 1
             raise PermissionError(13, 'in use', str(path))
@@ -2156,11 +2400,12 @@ def test_why_a_zip_was_not_written_is_reported_if_the_part_is_held(
     def disk_full(*args, **kwargs):
         raise OSError('disk full')
     monkeypatch.setattr(zipfile.ZipFile, 'write', disk_full)
-    held.update({'m.zip.part': 1000, 'network.json': 1000})
+    held.update({'.part': 1000, 'network.json': 1000})
     with pytest.raises(BundleError, match='disk full'):
         write_bundle(stub, tmp_path/'m.zip', 'Mini')
     assert _files(temp_folders) == ['network.json']
-    assert _is_warned_of(caplog, tmp_path/'m.zip.part', *temp_folders.iterdir())
+    part, = tmp_path.iterdir()
+    assert _is_warned_of(caplog, part, *temp_folders.iterdir())
 
 
 def test_a_file_held_for_a_moment_is_deleted(stub, tmp_path, temp_folders, held, caplog):
@@ -2389,18 +2634,37 @@ def test_a_project_without_a_folder_of_its_own(stub, tmp_path, project):
 # --- The command
 
 
+class StartedSource:
+    """Stands in for a VeneerCmd with the project open."""
+    pid = 4321
+    failure = None
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def wait(self):
+        if self.failure:
+            raise self.failure
+
+    def client(self):
+        return veneer.Veneer(port=9999)
+
+    def stop(self):
+        self.calls.append(('stop',))
+
+
 @pytest.fixture
 def started(stub, tmp_path, monkeypatch):
     """Stands in for a started Source. Returns what was started and stopped."""
     calls = []
-    (tmp_path/'Mini.rsproj').write_text('')
+    _project(tmp_path/'Mini.rsproj', 'Scenario 1')
     (tmp_path/'veneer.exe').write_text('')
 
-    def start(project, **kwargs):
-        calls.append(('start', str(project), kwargs))
-        return ['process'], [9999]
-    monkeypatch.setattr(veneer.manage, 'start', start)
-    monkeypatch.setattr(veneer.manage, 'kill_all_now', lambda processes: calls.append(('stop', processes)))
+    def start(exe, project, **kwargs):
+        calls.append(('start', str(exe), str(project), kwargs))
+        return StartedSource(calls)
+    monkeypatch.setattr(veneer.bundle, 'start_source', start)
+    monkeypatch.setattr(veneer.bundle, '_file_version', lambda path: '6.10.0.1' if path.name == 'RiverSystem.dll' else None)
     monkeypatch.setattr(veneer, 'Veneer', lambda port: calls.append(('connect', port)) or stub)
     return calls
 
@@ -2413,10 +2677,11 @@ def _project_args(folder, *more):
 def test_command_opens_the_project_and_stops_what_it_started(started, tmp_path, capsys):
     assert main(_project_args(tmp_path, '--with-results')) == 0
     assert [c[0] for c in started] == ['start', 'connect', 'stop']
-    options = started[0][2]
-    assert options['script'] is True and options['startup_timeout'] == 3600
-    assert options['return_log_paths'] is False and not options.get('remote')
-    assert started[1] == ('connect', 9999) and started[2] == ('stop', ['process'])
+    # With the version, stopping it also deletes the copy of the project that this process left
+    assert started[0] == ('start', str(tmp_path/'veneer.exe'), str(tmp_path/'Mini.rsproj'),
+                          {'scenario': None, 'version': '6.10.0.1'})
+    assert started[1] == ('connect', 9999)
+    assert 'from the scenario Scenario 1' in capsys.readouterr().out
     with zipfile.ZipFile(tmp_path/'m.zip') as z:
         assert json.loads(z.read('manifest.json'))['model_name'] == 'Mini'
         assert 'results/units.json' in z.namelist()
@@ -2425,29 +2690,30 @@ def test_command_opens_the_project_and_stops_what_it_started(started, tmp_path, 
 def test_command_stops_what_it_started_after_a_failure(stub, started, tmp_path, capsys):
     stub.fail('tabulate_inputs')
     assert main(_project_args(tmp_path)) == 1
-    assert started[-1] == ('stop', ['process'])
+    assert started[-1] == ('stop',)
     assert 'Source said no' in capsys.readouterr().err and not (tmp_path/'m.zip').exists()
 
 
 def test_a_failure_to_stop_source_does_not_hide_how_the_export_ended(stub, started, tmp_path, monkeypatch, capsys, caplog):
-    def cannot_stop(processes):
+    def cannot_stop(self):
         raise OSError('Access is denied')
-    monkeypatch.setattr(veneer.manage, 'kill_all_now', cannot_stop)
+    monkeypatch.setattr(StartedSource, 'stop', cannot_stop)
 
     assert main(_project_args(tmp_path)) == 0
     assert 'Wrote' in capsys.readouterr().out and (tmp_path/'m.zip').exists()
     record, = [r for r in caplog.records if r.levelname == 'WARNING']
     assert record.name == 'veneer.bundle'
-    assert 'Could not stop Source' in record.getMessage() and 'Access is denied' in record.getMessage()
+    assert all(text in record.getMessage() for text in ('Could not stop Source', 'Access is denied', '4321'))
 
     caplog.clear(); stub.fail('tabulate_inputs')
     assert main(_project_args(tmp_path)) == 1
     assert 'Source said no' in capsys.readouterr().err and 'Could not stop Source' in caplog.text
 
 
-def test_command_uses_an_open_project_without_stopping_it(started, tmp_path):
+def test_command_uses_an_open_project_without_stopping_it(started, tmp_path, capsys):
     assert main(['--port', '9950', '--out', str(tmp_path/'m.zip'), '--model-name', 'Trial']) == 0
     assert started == [('connect', 9950)]
+    assert 'from the scenario Scenario 1' in capsys.readouterr().out
     with zipfile.ZipFile(tmp_path/'m.zip') as z:
         assert json.loads(z.read('manifest.json'))['model_name'] == 'Trial'
 
@@ -2472,7 +2738,7 @@ def test_an_open_project_that_was_never_saved_needs_a_name(stub, started, tmp_pa
 def test_any_failure_is_one_line(started, tmp_path, capsys, monkeypatch, failure):
     def start(*args, **kwargs):
         raise failure
-    monkeypatch.setattr(veneer.manage, 'start', start)
+    monkeypatch.setattr(veneer.bundle, 'start_source', start)
     assert main(_project_args(tmp_path)) == 1
     err = capsys.readouterr().err
     assert err.count('\n') == 1 and err.strip()
@@ -2491,6 +2757,87 @@ def test_a_destination_that_does_not_exist_is_reported_before_starting(started, 
     assert 'nowhere' in capsys.readouterr().err and started == []
 
 
+def test_a_project_that_source_cannot_open_is_reported_without_its_folder(started, tmp_path, capsys, monkeypatch):
+    reason = "Could not load 'C:\\Users\\someone\\Mini.rsproj'"
+    monkeypatch.setattr(StartedSource, 'failure', SourceStartError(reason, True, ['Opening', reason]))
+    assert main(_project_args(tmp_path)) == 1
+    err = capsys.readouterr().err
+    assert "Source couldn't open the project: Could not load 'Mini.rsproj'" in err and started[-1] == ('stop',)
+
+
+def test_the_command_writes_over_neither_the_project_nor_another_file(started, tmp_path, capsys, monkeypatch):
+    project = tmp_path/'Mini.rsproj'
+    before = project.read_bytes()
+    (tmp_path/'notes.txt').write_text('mine')
+    for out in [project, tmp_path/'notes.txt'] + _other_paths(tmp_path, monkeypatch):
+        args = _project_args(tmp_path); args[-1] = str(out)
+        assert main(args) == 1
+        assert ("isn't a zip file" if out == tmp_path/'notes.txt' else 'is the project being exported') in capsys.readouterr().err
+    assert main(['--port', '9950', '--out', str(project)]) == 1
+    assert started == [] and project.read_bytes() == before and (tmp_path/'notes.txt').read_text() == 'mine'
+
+
+# --- Several scenarios
+
+
+@pytest.fixture
+def two_scenarios(stub, started, tmp_path):
+    stub.scenarios = ['Old', 'Calibrated; 2']
+    _project(tmp_path/'Mini.rsproj', *stub.scenarios)
+
+
+def test_one_of_several_scenarios_is_never_chosen_silently(two_scenarios, started, tmp_path, capsys):
+    assert main(_project_args(tmp_path)) == 1
+    err = capsys.readouterr().err
+    assert 'has 2 scenarios: Old; Calibrated; 2. Choose one with --scenario NAME' in err
+    assert started == [] and not (tmp_path/'m.zip').exists()
+
+
+def test_the_scenario_asked_for_is_exported(two_scenarios, stub, started, tmp_path, capsys):
+    stub.scenario = 'Calibrated; 2'
+    assert main(_project_args(tmp_path, '--scenario', 'Calibrated; 2')) == 0
+    assert started[0][3]['scenario'] == 'Calibrated; 2'
+    assert 'from the scenario Calibrated; 2' in capsys.readouterr().out
+    with zipfile.ZipFile(tmp_path/'m.zip') as z:
+        assert json.loads(z.read('run_config.json'))['scenario'] == 'Calibrated; 2'
+
+
+def test_an_unknown_scenario_is_refused_with_the_list(two_scenarios, started, tmp_path, capsys):
+    assert main(_project_args(tmp_path, '--scenario', 'calibrated')) == 1
+    err = capsys.readouterr().err
+    assert 'no scenario named calibrated' in err and 'Old; Calibrated; 2' in err and started == []
+
+
+def test_a_scenario_whose_name_is_a_number_is_asked_for_by_position(stub, started, tmp_path):
+    _project(tmp_path/'Mini.rsproj', '2', '1'); stub.scenario = '1'
+    assert main(_project_args(tmp_path, '--scenario', '1')) == 0
+    assert started[0][3]['scenario'] == '2'
+
+
+def test_two_scenarios_of_one_name_cannot_be_told_apart(started, tmp_path, capsys):
+    _project(tmp_path/'Mini.rsproj', 'Same', 'Same')
+    assert main(_project_args(tmp_path, '--scenario', 'Same')) == 1
+    err = capsys.readouterr().err
+    assert 'more than one scenario named Same' in err and '--port' in err and started == []
+
+
+def test_another_scenario_than_the_one_asked_for_is_refused(two_scenarios, started, tmp_path, capsys):
+    assert main(_project_args(tmp_path, '--scenario', 'Old')) == 1
+    assert 'opened the scenario Scenario 1, not Old' in capsys.readouterr().err and started[-1] == ('stop',)
+    assert not (tmp_path/'m.zip').exists()
+
+
+def test_scenarios_that_the_project_file_does_not_name(stub, started, tmp_path, capsys):
+    _project(tmp_path/'Mini.rsproj')
+    assert main(_project_args(tmp_path, '--scenario', 'Old')) == 1
+    assert "can't be read" in capsys.readouterr().err and started == []
+    assert main(_project_args(tmp_path)) == 0
+    stub.scenarios = ['Scenario 1', 'Calibrated']
+    assert main(_project_args(tmp_path)) == 1
+    err = capsys.readouterr().err
+    assert '2 scenarios: Scenario 1; Calibrated' in err and '--port' in err
+
+
 def test_results_need_project(tmp_path):
     with pytest.raises(SystemExit) as e: main(['--port', '1', '--with-results', '--out', str(tmp_path/'m.zip')])
     assert e.value.code == 2
@@ -2499,7 +2846,7 @@ def test_results_need_project(tmp_path):
 @pytest.mark.parametrize('args', [
     [], ['--port', '1'], ['--out', 'm.zip'], ['--project', 'a', '--out', 'm.zip'],
     ['--port', '1', '--project', 'a', '--veneer-exe', 'b', '--out', 'm.zip'],
-    ['--port', '1', '--veneer-exe', 'b', '--out', 'm.zip']])
+    ['--port', '1', '--veneer-exe', 'b', '--out', 'm.zip'], ['--port', '1', '--scenario', 'b', '--out', 'm.zip']])
 def test_bad_arguments(args):
     with pytest.raises(SystemExit) as e:
         main(args)

@@ -74,13 +74,30 @@ v.retrieve_multiple_time_series?
 python -m veneer.bundle --project ExampleProject.rsproj --veneer-exe FlowMatters.Source.VeneerCmd.exe --out ExampleProject.zip
 ```
 
+* `--scenario "Scenario 1"` chooses the scenario to export, with `--project`. If the project has more than one, you must choose: the export stops and lists them if you don't, or if there is none of that name.
 * `--with-results` also runs the model and includes the daily flow of each link, for checking the imported model. It needs a daily model set to run as a single analysis.
-* `--port 9876`, in place of `--project` and `--veneer-exe`, exports the project already open in Source, with Veneer running and scripts allowed. It changes nothing in the open project. `--with-results` isn't available, because it would change what the project records and clear its runs.
+* `--port 9876`, in place of `--project` and `--veneer-exe`, exports the scenario open in Source, with Veneer running and scripts allowed. It changes nothing in the open project. `--with-results` isn't available, because it would change what the project records and clear its runs.
 * `--model-name` names the model. The default is the project file's name.
+* `--out` can name an existing zip file, which is replaced once the export succeeds. The export stops, before starting Source, if it names the project itself, or any other file that isn't a zip or is a Source project.
 
-With `--project`, the command opens the project, changes it in memory only and closes it without saving. That includes switching off any automatic saving of results, so `--with-results` leaves no files beside the project.
+The command says which scenario it exported.
 
-If the export can't be complete, it stops with the reason. The reasons are listed below.
+With `--project`, the command opens the project, changes it in memory only and closes it without saving. That includes switching off any automatic saving of results, so `--with-results` leaves no files beside the project, unless a plugin saves some of its own.
+
+If the export can't be complete, it stops with the reason. The reasons are listed below. What it leaves out or can't tell, but doesn't stop for, is a warning.
+
+**Warnings.** The command shows them, and they are in the zip, as `warnings` in `run_config.json`. That is always a list, empty if there are none, of `{"code": "...", "message": "...", "items": ["...", ...]}`. The items are the names the message is about. A name that holds a file path is cut to the file's name, or left out. Each code is there at most once:
+
+| Code | Items | Meaning |
+|---|---|---|
+| `unrecognised_plugins` | types of model, each with its plugin | a plugin that isn't part of Source has added a model to the scenario, or adds one to every project it is loaded with. The export can't tell what it changes, so the flows in Ockwa may differ from Source. With `--with-results`, the flows include what the plugin did in the run |
+| `plugin_inputs` | time series and functions | used by such a plugin's model, so not exported |
+| `possible_leftovers` | time series and functions | on models that aren't in the network. Probably left over from models that have been replaced, but such a plugin might use them. Not exported |
+| `leftovers` | time series and functions | left over from models that have been replaced. No effect, so not exported |
+| `gauge_observations` | gauges | observed flow on a gauge that doesn't adjust flow. No effect, so not exported |
+| `ignored_input_set_data` | data sources | data for an input set that Source ignores in a run. See Input sets below |
+| `matched_by_position` | data sources | reloaded from a file in which some series now have another name, so check that the columns are the right ones |
+| `not_a_single_run` | the analysis | the project is set to run as another kind of analysis, which the export doesn't describe |
 
 It also stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source in Source, then export again. Two things to know about this check:
 
@@ -96,9 +113,10 @@ The exported values must be the ones a run in Source would use, so what happens 
 * the current input set, or one it inherits from, holds changes to the model, typed in or read from a file, or its file is missing or can't be read;
 * the run starts from a snapshot;
 * the scenario is set up for river operations;
-* a plugin that isn't part of Source itself has added a model to the project, or adds one to every project it is loaded with, as it could act during a run. Remove the model from the project, or open the project in a Source without that plugin;
 * a catchment has a catchment model, or a link has a model from a plugin;
 * a link with storage routing has an active groundwater model, including Source's own. It moves water between the link and the groundwater, which changes the flow. Groundwater models that a run doesn't use don't matter.
+
+A plugin's model that belongs to the scenario as a whole, not to a catchment or link, gives a warning instead.
 
 **Input sets.** The export uses the project's current input set. It stops if:
 
@@ -108,9 +126,9 @@ The exported values must be the ones a run in Source would use, so what happens 
 
 **Parts of the model the export can't describe.** It stops if:
 
-* the open scenario is empty, or has no subcatchments. Ockwa imports catchment models only;
+* the scenario is empty, or has no subcatchments. Ockwa imports catchment models only;
 * a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
-* a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model, or on a property that isn't an input or parameter of its runoff or routing model;
+* a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model (one on a plugin's model of the whole scenario gives a warning instead), or on a property that isn't an input or parameter of its runoff or routing model;
 * several time series, or several functions, are on one property;
 * the project is set to add the runoff from each catchment at the start of its link, not at the end, and a link has routing other than storage routing or straight through routing. If those links all have lag routing or Laurenson lag routing, you can set the project to add the runoff at the end instead. Don't do that for other kinds, such as Muskingum: Source would lose the runoff;
 * a link is deactivated. So is a node, if that changes the flow: a storage, for example, or a node where links join;
@@ -155,7 +173,7 @@ finally:
 ```
 
 * `veneer_folder` holds a build of Veneer for that version of Source, with its command line program.
-* The merged copy is temporary, about 400 MB, and links to Source's subfolders where it can. Source's own folder isn't changed. Call `remove_leftover_copies(folder_for_copies)` when your program starts, to clear up after one that was killed.
+* The merged copy is temporary, about 400 MB, and links to Source's subfolders where it can. Making it doesn't change Source's own folder, but a program that writes to a linked folder in the copy writes to Source's. Call `remove_leftover_copies(folder_for_copies)` when your program starts, to clear up after one that was killed.
 * The project is opened where it is, and VeneerCmd runs with scripts allowed, on this computer only. It ends when your program does, even if that is killed.
 * If Source can't open the project, `wait` raises `SourceStartError` with the reason. Nothing is printed.
 

@@ -1,6 +1,6 @@
 # Source settings and the Ockwa export
 
-`veneer.bundle` must export the values a run in Source would use, or stop. This table lists the settings saved in a Source project that needed a decision: whether each is exported, stops the export, or has no effect on flow.
+`veneer.bundle` must export the values a run in Source would use, or stop. This table lists the settings saved in a Source project that needed a decision: whether each is exported, stops the export, gives a warning, or has no effect on flow.
 
 **Use it to check the next Source version.** It was made from Source 6.10, from its persistence mappings (`.hbm.xml`) and by reading what its classes do in a run. Compare the saved properties of these classes in the new version with this list, and look into any that are new or behave differently. For 5.30 and 5.50, only the export of an ordinary project was checked.
 
@@ -9,6 +9,8 @@
 Saved properties that aren't listed are exported as they are, are part of a setting below, or are only identifiers, display, log and result file settings, constituents or orders.
 
 "Refused" means the export stops and names the element. `UNSTATED_SCRIPT` and `START_CHANGES_SCRIPT` in `veneer/bundle_scripts.py` find most of these.
+
+A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.py` has them all.
 
 ## Links
 
@@ -67,7 +69,7 @@ Saved properties that aren't listed are exported as they are, are part of a sett
 | `SelectedInputSet` | exported; refused if it holds changes to the model | a run applies the changes. It uses the data of the topmost input set |
 | `SnapshotRunningConfiguration`, `SnapshotContainer` | refused if the run starts from a snapshot | taking snapshots only records |
 | `_operationsMaster`, `OperationsForecastManager` | refused if river operations are on | can replace inputs |
-| `PluginDataModels`, and `RuntimePluginDataModels`, which isn't saved | refused if a model isn't part of Source itself | what it changes in a run isn't known. `PLUGIN_MODELS_SCRIPT` lists Source's own |
+| `PluginDataModels`, and `RuntimePluginDataModels`, which isn't saved | a warning if a model isn't part of Source itself | what it changes in a run isn't known. `PLUGIN_MODELS_SCRIPT` lists Source's own, and `ConstituentTotaliser`, a plugin that comes with Source and only adds up constituents. Series and functions that such a model uses, or might, are left out with a warning |
 | `NumberOfRuns` | no effect | only for analyses of several runs |
 | `RunSeparateNetworksInParallel`, `ProcessCatchmentsInParallel`, `ProcessWaterUserOrdersInParallel` | no effect | same calculations |
 | `StorageStrategy`, `WeirStrategy` | no effect | storages and weirs only |

@@ -6,7 +6,8 @@ generation and routing, and adds what an importer needs in order to run the same
 time series and functions behind each model input and parameter, the series themselves, and
 the period, time step and input set the project is set to run with.
 
-An export is complete or it fails: anything Source doesn't answer in full raises BundleError.
+An export is complete or it fails: anything Source doesn't answer in full raises BundleError. What the
+user should know about a finished one is in the warnings of its run_config.json.
 
 write_bundle writes the export of an open project as one zip file. As a command:
 
@@ -14,6 +15,7 @@ write_bundle writes the export of an open project as one zip file. As a command:
 '''
 import argparse
 import copy
+import errno
 import gzip
 import hashlib
 import json
@@ -25,8 +27,10 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -35,12 +39,13 @@ import pandas as pd
 import requests
 
 import veneer
-import veneer.manage as manage
 from veneer.bundle_scripts import (
-    GAUGES_SCRIPT, OWNERS_SCRIPT, RELOAD_SCRIPT, RUNOFF_ENTRY_SCRIPT, START_CHANGES_SCRIPT, STOP_SAVING_SCRIPT,
-    UNSTATED_SCRIPT, USED_ITEMS_SCRIPT, USES_SCRIPT)
+    GAUGES_SCRIPT, OWNERS_SCRIPT, RELOAD_SCRIPT, RUNOFF_ENTRY_SCRIPT, SCENARIOS_SCRIPT, START_CHANGES_SCRIPT,
+    STOP_SAVING_SCRIPT, UNSTATED_SCRIPT, USED_ITEMS_SCRIPT, USES_SCRIPT)
 from veneer.extract_config import SourceExtractor
 from veneer.general import _veneer_url_safe_id_string, parse_veneer_date
+from veneer.source_install import NotAProject, _file_version, read_project
+from veneer.source_process import SourceStartError, UnknownScenario, scenario_argument, start_source
 from veneer.utils import _unicode_literal
 
 logger = logging.getLogger(__name__)
@@ -54,9 +59,6 @@ DATA_SOURCE_PREFIX = '/dataSources/'
 SINGLE_RUN = 'RiverSystem.MultiRunning.SingleConfiguration'
 
 FLOW_LABEL = 'downstream_flow_volume'
-
-# Port asked for when opening a project. Veneer takes the next free one if it is in use.
-DEFAULT_PORT = 9876
 
 # What to say of each kind of setting that UNSTATED_SCRIPT reports
 UNSTATED = {
@@ -77,6 +79,29 @@ UNSTATED = {
                       'won\'t run the project (use series with the time step of the run)',
     'unclear step': 'input time series with a time step, eg an irregular one, that can\'t be compared with the run\'s '
                     '(use series with the time step of the run)',
+}
+
+# The warnings that go in run_config.json, by code. Each comes with a list of the names it is about,
+# which the message doesn't repeat
+WARNINGS = {
+    'unrecognised_plugins': 'The project uses plugin models that the export doesn\'t recognise. The export can\'t tell '
+                            'what they change, so the flows in Ockwa may differ from Source.',
+    'plugin_inputs': 'These time series or functions are used by a plugin model that the export doesn\'t recognise. They '
+                     'are not exported.',
+    'possible_leftovers': 'These time series or functions are on models that aren\'t in the network. They are probably '
+                          'left over from models that have been replaced, but a plugin model that the export doesn\'t '
+                          'recognise might use them. They are not exported.',
+    'leftovers': 'These time series or functions are left over from models that have been replaced. They don\'t affect '
+                 'the simulation, and are not exported.',
+    'gauge_observations': 'These gauges have observed flow. It doesn\'t affect the simulation, and is not exported.',
+    'ignored_input_set_data': 'These data sources have data for an input set that Source ignores in a run. The export, '
+                              'like a run, uses only the data for the topmost input set that the current one inherits '
+                              'from.',
+    'matched_by_position': 'These data sources were reloaded from their files, as a run does. Source matched their series '
+                           'by position, and some have a different name in the file from before. If the columns of a file '
+                           'may have changed, check that the series are the right ones.',
+    'not_a_single_run': 'The project is set to run as this analysis, not as a single run. The export describes the model, '
+                        'with the period set for the analysis, but not how the analysis runs it.',
 }
 
 # Routing, of the kinds whose tables can't state where runoff enters, that can add it at the end of the
@@ -108,6 +133,31 @@ class BundleError(RuntimeError):
             self.summary = str(self)
 
 
+# The folders of a path on Windows, as written or with each \ doubled
+_FOLDERS = re.compile(r'(?:(?<![^\W_])[A-Za-z]:[\\/]+|(?<![\\:\w])\\\\+)(?:[^\\/:*?"<>|\r\n]+[\\/]+)*')
+_STACK_TRACE = re.compile(r'\s+at \S|\s*(?:File ".*", line \d|Traceback \(|(?:Server|Python) stack trace:)')
+
+
+def _reason(error):
+    '''
+    What an error says, for the user: without a stack trace, or the folder of any file it names.
+    Log the error itself at debug level.
+    '''
+    fault = getattr(error, 'fault', None) or (error.args[0] if error.args else None)
+    if isinstance(fault, dict):                 # as Veneer reports an error in Source
+        log = [str(line) for line in fault.get('Log') or []][-10:]          # of a failed run
+        messages = []
+        while isinstance(fault, dict):
+            messages.append(fault.get('Message') or fault.get('ExceptionType'))
+            fault = fault.get('InnerException')
+        text = ': '.join(_without_repeats(m for m in messages if m)) or 'Source gave no reason'
+        text += ' (%s)' % '; '.join(log) if log else ''
+    else:
+        text = str(error)
+    lines = [line for line in text.splitlines() if not _STACK_TRACE.match(line)]
+    return _FOLDERS.sub('', '\n'.join(lines))
+
+
 def _query(name, fn, *args, **kwargs):
     '''Call fn, reporting any failure as a BundleError naming the query.'''
     try:
@@ -115,7 +165,8 @@ def _query(name, fn, *args, **kwargs):
     except BundleError:
         raise
     except Exception as e:
-        raise BundleError('%s failed: %s' % (name, e)) from e
+        logger.debug('%s failed', name, exc_info=True)
+        raise BundleError('%s failed: %s' % (name, _reason(e))) from e
 
 
 def _without_repeats(values):
@@ -153,13 +204,16 @@ def _checked(source, models, members):
 
 
 class BundleExtractor(SourceExtractor):
-    def __init__(self, v, dest, allow_changes_in_memory=False, **kwargs):
+    def __init__(self, v, dest, allow_changes_in_memory=False, private=(), **kwargs):
+        '''private: patterns for text that can't be exported, which the warnings leave out of names.'''
         super().__init__(v, dest, **kwargs)
         self.allow_changes_in_memory = allow_changes_in_memory
+        self.private = private
 
     def extract_source_config(self):
         self.current_dest = self.dest
         self._ensure()
+        self.warnings = []
 
         self.progress('Getting the network')
         self.network = _query('network', self.v.retrieve_json, '/network')
@@ -183,6 +237,23 @@ class BundleExtractor(SourceExtractor):
         self._warn_of_ignored_data(paths)
         self._reload_data_sources(paths)
         self._extract_input_series(paths)
+        # Last, as it holds the warnings
+        self.write_json('run_config', dict(self.run_config, warnings=self.warnings))
+
+    def _add_warning(self, code, items):
+        '''Add a warning to the export, about the items with these names.'''
+        def public(name):
+            for text in (name, ntpath.basename(name)):
+                if not _has_private_text(text, self.private):
+                    return text
+            return '(a name with a file path in it)'
+        self.warnings.append({
+            'code': code, 'message': WARNINGS[code], 'items': _without_repeats(public(name) for name in items)})
+
+    def write_json(self, fn, data):
+        # Closed here, so that a failure to write it isn't lost
+        with self.writeable(fn + '.json') as f:
+            json.dump(data, f)
 
     def write_csv(self, fn, df):
         # Without the time in the compressed file, so an unchanged project gives the same files
@@ -194,7 +265,7 @@ class BundleExtractor(SourceExtractor):
         features = self.network['features']
         if any(f['properties'].get('feature_type') == 'catchment' for f in features):
             return
-        raise BundleError('The open scenario, %s, has no %s. If the model is in another scenario, open that one' % (
+        raise BundleError('The open scenario, %s, has no %s. If the model is in another scenario, choose that one' % (
             _query('scenario.Name', self.v.model.get, 'scenario.Name'),
             'catchment model to export: it has nodes or links, but no subcatchments' if features
             else 'model to export: it is empty'))
@@ -221,9 +292,10 @@ class BundleExtractor(SourceExtractor):
         problems = []
         plugins = []
         elements = {}
+        # The last of each is the type of model for one on an element, or the plugin of a plugin's
         for kind, name, count in model.simplify_response(response) or []:
             if kind == 'plugin':
-                plugins.append(name)
+                plugins.append('%s (%s)' % (name, count))
                 continue
             if kind in ('catchment', 'link', 'groundwater'):
                 elements.setdefault((kind, count), []).append(name)
@@ -261,7 +333,9 @@ class BundleExtractor(SourceExtractor):
         if problems:
             raise BundleError('Source would change the model when a run starts, so the exported values might not be '
                               'the ones a run uses', problems=problems)
-        self._check_plugins(plugins)
+        if plugins:
+            self._add_warning('unrecognised_plugins', plugins)
+            logger.warning('%s They are: %s', WARNINGS['unrecognised_plugins'], ', '.join(_without_repeats(plugins)))
 
     def _check_unstated(self):
         '''Refuse a project with settings that change the flow in a run and that no table states.'''
@@ -277,27 +351,23 @@ class BundleExtractor(SourceExtractor):
                 problems=['%s: %s' % (UNSTATED[kind], ', '.join(names)) for kind, names in found.items()],
                 advice='If the model can do without them, change them in Source and save the project under a new name')
 
-    def _check_plugins(self, names):
-        '''Refuse a project with plugin models, given by name, that could act during a run in unknown ways.'''
-        if names:
-            message = ('The export can\'t tell what these plugin models change during a run, so the exported values '
-                       'might not be the ones a run uses: %s. If they aren\'t needed, remove them from the project, or '
-                       'open the project in a Source without that plugin' % ', '.join(names))
-            raise BundleError(message)           # to only warn: logger.warning(message)
-
     def _sources_of(self, paths):
         '''The positions of the data sources of the series at these paths.'''
         ids = {DATA_SOURCE_PREFIX + self._split_path(path)[0] for path in paths}
         return [position for position, source in enumerate(self.data_sources) if source['id'] in ids]
 
     def _warn_of_ignored_data(self, paths):
+        names = []
         for position in self._sources_of(paths):
             ignored = self.ignored_sets[position]
             if ignored and self.used_items[position] >= 0:
+                names.append(self.data_sources[position]['Name'])
                 logger.warning('Data source %s has data for input set%s %s, which Source ignores in a run. The export, '
                                'like a run, uses the data for %s, the topmost input set that %s inherits from',
                                self.data_sources[position]['Name'], 's' if len(ignored) > 1 else '',
                                ', '.join(ignored), self.top_input_set, self.input_set)
+        if names:
+            self._add_warning('ignored_input_set_data', names)
 
     def _reload_data_sources(self, paths):
         '''
@@ -315,19 +385,21 @@ class BundleExtractor(SourceExtractor):
                 'not be the ones a run uses: %s. Reload it in Source and turn off Reload on Run for it, or save the '
                 'project, close Source and export the project file instead. Saving keeps your own changes: the export '
                 'hasn\'t made any' % ', '.join(name for _, name in reloading))
-        for position, name in reloading:
-            self._reload_data_source(position, name)
+        by_position = [name for position, name in reloading if self._reload_data_source(position, name)]
+        if by_position:
+            self._add_warning('matched_by_position', by_position)
         # What Veneer said of them, such as their periods, may have changed
         self.data_sources = _query('data_sources', self.v.data_sources)
         self._find_used_items()
 
     def _reload_data_source(self, position, name):
+        '''Returns whether Source matched its series, by position, to some of another name.'''
         model = self.v.model
         script = model._init_script() + RELOAD_SCRIPT % (_unicode_literal(self.input_set), position)
         response = _query('Reloading data source %s' % name, model._safe_run, script)['Response']
         outcome, renamed = model.simplify_response(response) or ['nothing', 0]
         if outcome == 'unchanged':
-            return
+            return False
         if outcome != 'reloaded':
             raise BundleError('Data source %s is set to reload when a run starts, but %s' % (name, {
                 'missing': 'its file can\'t be found. Put the file back where the project expects it',
@@ -341,6 +413,7 @@ class BundleExtractor(SourceExtractor):
                            'file may have changed, check that these are the right ones', name, renamed)
         else:
             logger.info('Reloaded data source %s from its file, as a run does', name)
+        return bool(renamed)
 
     def _find_used_items(self):
         '''
@@ -361,9 +434,11 @@ class BundleExtractor(SourceExtractor):
             return _query(expression, self.v.model.get, expression)
 
         config = 'scenario.CurrentConfiguration.'
+        as_date = '.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)'
         self.analysis_type = get(config + 'GetType().FullName')
         if self.analysis_type != SINGLE_RUN:
             self.analysis_name = get(config + 'Name')
+            self._add_warning('not_a_single_run', [self.analysis_name])
             logger.warning('The project is set to run as %s, not as a single run. The export describes the model, '
                            'with the period set for that analysis, but not how that analysis runs it.',
                            self.analysis_name)
@@ -374,27 +449,27 @@ class BundleExtractor(SourceExtractor):
             'input_set': self.input_set,
             # Dates only, here and in _input_series, as only daily models can be imported. Hourly
             # support needs times in the bundle format.
-            # Formatted by Source: str() of a date depends on the computer's locale
-            'start_date': get(config + 'StartDate.ToString("yyyy-MM-dd")'),
-            'end_date': get(config + 'EndDate.ToString("yyyy-MM-dd")'),
+            # Formatted by Source: str() of a date depends on the computer's locale, as does the calendar
+            # that a format alone uses
+            'start_date': get(config + 'StartDate' + as_date),
+            'end_date': get(config + 'EndDate' + as_date),
             'time_step': get(config + 'TimeStep.Name'),
             'timestep_seconds': int(seconds) if seconds.is_integer() else seconds,
         }
-        self.write_json('run_config', self.run_config)
 
     def _check_gauges(self):
         '''
-        Returns the positions of the gauges that leave flow alone, and what is wrong with the rest.
+        Returns the gauges that leave flow alone, as position -> name, and what is wrong with the rest.
         '''
         model = self.v.model
         script = model._init_script() + GAUGES_SCRIPT
         response = _query('gauges', model._safe_run, script)['Response']
 
-        passive = set()
+        passive = {}
         problems = []
         for position, name, mode in model.simplify_response(response):
             if mode == 'False':
-                passive.add(position)
+                passive[position] = name
             elif mode == 'True':
                 problems.append('gauge %s adjusts flow to match observations (UnaccountedDifferenceMode is on), '
                                 'which Ockwa can\'t reproduce' % name)
@@ -416,26 +491,37 @@ class BundleExtractor(SourceExtractor):
 
         passive_gauges, problems = self._check_gauges()
         covered = {}
-        replaced = {}
+        left_out = {'replaced': {}, 'unsure': {}, 'plugin': {}}
+        observed = []
         for what, kind, position, element, prop, name, is_used, identifier in model.simplify_response(response):
             if kind in exported:
                 # Source can record one series twice on a property
                 uses = covered.setdefault((what, kind, position, element, prop), {})
                 uses[identifier] = (name, is_used and uses.get(identifier, (name, True))[1])
-            elif kind == 'replaced':
-                replaced.setdefault((what, name, identifier), []).append('%s of %s' % (prop, element))
+            elif kind in left_out:
+                left_out[kind].setdefault((what, name, identifier), []).append('%s of %s' % (prop, element))
             elif (what, kind, prop) == ('time series', 'gauge', 'GaugingFlow') and position in passive_gauges:
+                observed.append(passive_gauges[position])
                 logger.warning('%s has observed flow (time series %s). It doesn\'t affect the simulation, '
                                'and the observations are not exported.', element, name)
             else:
                 problems.append('%s of %s: %s %s is on something the export doesn\'t cover' % (
                     prop, element, what, name))
 
-        # An object that isn't in the model can't affect a run
-        for (what, name, _), uses in replaced.items():
-            logger.warning('%d use%s of %s %s left over from models that have been replaced; not exported (%s%s)',
-                           len(uses), '' if len(uses) == 1 else 's', what, name, ', '.join(uses[:3]),
-                           ', ...' if len(uses) > 3 else '')
+        if observed:
+            self._add_warning('gauge_observations', observed)
+        for kind, code, where in (
+                # An object that isn't in the model can't affect a run
+                ('replaced', 'leftovers', 'left over from models that have been replaced'),
+                ('unsure', 'possible_leftovers', 'on models that aren\'t in the network, though a plugin model that the '
+                                                 'export doesn\'t recognise might use them'),
+                ('plugin', 'plugin_inputs', 'by a plugin model that the export doesn\'t recognise')):
+            for (what, name, _), uses in left_out[kind].items():
+                logger.warning('%d use%s of %s %s %s; not exported (%s%s)',
+                               len(uses), '' if len(uses) == 1 else 's', what, name, where, ', '.join(uses[:3]),
+                               ', ...' if len(uses) > 3 else '')
+            if left_out[kind]:
+                self._add_warning(code, [name for _, name, _ in left_out[kind]])
 
         for (what, kind, position, element, prop), uses in covered.items():
             uses = list(uses.values())
@@ -841,6 +927,10 @@ def _strings(value):
                 yield s
 
 
+def _has_private_text(text, patterns):
+    return any(pattern.search(t) for t in (text, unquote(text)) for pattern in patterns)
+
+
 def _check_private_text(name, content, patterns):
     '''Raise BundleError if an exported file holds a path or a user name.'''
     if name.endswith('.gz'):
@@ -875,7 +965,7 @@ def _sha256(contents):
     return digest.hexdigest()
 
 
-def _checked_contents(folder, model_name, status):
+def _checked_contents(folder, model_name, status, patterns):
     '''The files in the folder, by name in the bundle, and the manifest. Refuses private text in any of them.'''
     contents = {p.relative_to(folder).as_posix(): p for p in Path(folder).rglob('*') if p.is_file()}
     manifest = json.dumps({
@@ -889,7 +979,6 @@ def _checked_contents(folder, model_name, status):
         'files': sorted(contents),
     }, indent=2)
 
-    patterns = _private_patterns(status)
     _check_private_text(MANIFEST, manifest.encode('utf-8'), patterns)
     for name in sorted(contents):
         _check_private_text(name, contents[name].read_bytes(), patterns)
@@ -918,6 +1007,48 @@ def _delete(paths):
                    'project, so delete it yourself', ' or '.join(paths))
 
 
+def _check_out(out, project):
+    '''Refuse to write over the project, or over any file that isn't a zip. project: its path, if known.'''
+    if project and _is_same_file(out, project):
+        raise BundleError('%s is the project being exported. Give the zip file another name' % out.name)
+    if os.path.lexists(str(out)) and not _is_ordinary_zip(out):
+        raise BundleError('%s exists and isn\'t a zip file (or is a Source project, or can\'t be read), so it won\'t be '
+                          'replaced. Give the zip file another name' % out.name)
+
+
+def _is_same_file(a, b):
+    try:
+        return os.path.samefile(str(a), str(b))
+    except OSError:         # one of them doesn't exist, or can't be reached
+        return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b)))
+
+
+def _is_ordinary_zip(path):
+    '''Whether this is a zip file, but not a Source project, which is one too.'''
+    if not zipfile.is_zipfile(str(path)):
+        return False
+    try:
+        read_project(path)
+        return False
+    except NotAProject:
+        return True
+
+
+@contextmanager
+def _temporary_files():
+    '''Say so if the drive for temporary files is full.'''
+    try:
+        yield
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
+        logger.debug('No space for temporary files', exc_info=True)
+        drive = os.path.splitdrive(tempfile.gettempdir())[0]
+        # Without the cause, which would look like a failure to write the zip
+        raise BundleError('There isn\'t enough free space for the export\'s temporary files%s. Free some space, then '
+                          'export again' % (' on drive %s' % drive if drive else '')) from None
+
+
 def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_memory=False):
     '''
     Export the project open in Source, through the Veneer client v, to a zip file.
@@ -934,37 +1065,48 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
 
     Raises BundleError, leaving any existing file at out_path as it was, if the project can't be
     exported completely or the export would include file paths or a user name. Its summary and
-    problems give the reasons one by one.
+    problems give the reasons one by one. An existing file is replaced only if it is a zip, and not
+    a Source project.
+
+    What the user should know about a finished export is logged, and is in the warnings of its
+    run_config.json: a list of {'code', 'message', 'items'}, where the items are names. WARNINGS has
+    the codes.
     '''
     out = Path(out_path)
-    part = Path(str(out) + '.part')
+    # Its own name, as another export may be writing to the same place. No longer than with .part added
+    part = out.with_name('%s.%s.part' % (out.name[:-9], uuid.uuid4().hex[:8]))
     status = _query('status', v.status)
     if not isinstance(status, dict) or not status.get('SourceVersion'):
         raise BundleError('Veneer didn\'t report the version of Source')
+    _check_out(out, status.get('ProjectFullFilename'))
+    patterns = _private_patterns(status)
 
-    temporary = tempfile.mkdtemp(prefix='veneer-bundle-')
-    made = [temporary]
+    made = []
     try:
-        folder = os.path.join(temporary, 'bundle')
-        extractor = BundleExtractor(v, folder, allow_changes_in_memory=allow_changes_in_memory)
-        extractor.extract_source_config()
-        if with_results:
-            extractor.check_results_possible()
-        contents, manifest = _checked_contents(folder, model_name, status)
+        with _temporary_files():
+            temporary = tempfile.mkdtemp(prefix='veneer-bundle-')
+            made.append(temporary)
+            folder = os.path.join(temporary, 'bundle')
+            extractor = BundleExtractor(v, folder, allow_changes_in_memory=allow_changes_in_memory, private=patterns)
+            extractor.extract_source_config()
+            if with_results:
+                extractor.check_results_possible()
+            contents, manifest = _checked_contents(folder, model_name, status, patterns)
 
-        if with_results:
-            extractor.extract_flow_results()
-            contents, manifest = _checked_contents(folder, model_name, status)
+            if with_results:
+                extractor.extract_flow_results()
+                contents, manifest = _checked_contents(folder, model_name, status, patterns)
 
         try:
-            with zipfile.ZipFile(str(part), 'w', zipfile.ZIP_DEFLATED) as z:
+            with zipfile.ZipFile(str(part), 'x', zipfile.ZIP_DEFLATED) as z:
                 made.append(str(part))
                 z.writestr(MANIFEST, manifest)
                 for name in sorted(contents):
                     z.write(str(contents[name]), name)
             os.replace(str(part), str(out))
         except OSError as e:
-            raise BundleError('Could not write %s: %s' % (out, e)) from e
+            logger.debug('Could not write the zip', exc_info=True)
+            raise BundleError('Could not write %s: %s' % (out.name, e.strerror or _reason(e))) from e
     finally:
         _delete(made)
     return out
@@ -976,6 +1118,7 @@ def _arg_parser():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--port', type=int, help='Port of a running Veneer, with the project open and scripts allowed')
     source.add_argument('--project', help='Source project file to open')
+    parser.add_argument('--scenario', metavar='NAME', help='Scenario to export, needed if --project has several')
     parser.add_argument('--veneer-exe', help='Veneer command line program to open --project with')
     parser.add_argument('--out', required=True, help='Zip file to write')
     parser.add_argument('--model-name', help='Name for the model (default: the project file\'s name)')
@@ -984,12 +1127,11 @@ def _arg_parser():
     return parser
 
 
-def _export(port, args):
-    v = veneer.Veneer(port=port)
+def _export(v, args):
     try:
         status = v.status()
     except requests.exceptions.ConnectionError as e:
-        raise BundleError('Could not connect to Veneer on port %d. Is it running?' % port) from e
+        raise BundleError('Could not connect to Veneer on port %d. Is it running?' % args.port) from e
     name = args.model_name or ntpath.splitext(ntpath.basename(
         status.get('ProjectFullFilename') or status.get('ProjectFile') or ''))[0]
     if not name:
@@ -999,27 +1141,85 @@ def _export(port, args):
                         allow_changes_in_memory=args.project is not None)
 
 
+def _several_scenarios(names, advice):
+    return BundleError('The project has %d scenarios' % len(names), problems=[n or '(no name)' for n in names],
+                       advice=advice)
+
+
+def _scenario_to_open(args):
+    '''The scenario to ask VeneerCmd for, or None for the only one. Never chooses one of several.'''
+    try:
+        names = read_project(args.project).scenarios
+    except NotAProject as e:
+        raise BundleError(_reason(e)) from e
+    if args.scenario is None:
+        if len(names) > 1:
+            raise _several_scenarios(names, 'Choose one with --scenario NAME')
+        return None
+    if not names:
+        raise BundleError('The names of the project\'s scenarios can\'t be read, so %s can\'t be chosen. Open it in '
+                          'Source and use --port' % args.scenario)
+    try:
+        return scenario_argument(args.scenario, names)
+    except UnknownScenario as e:
+        raise BundleError('%s. Its scenarios are' % e, problems=[n or '(no name)' for n in names],
+                          advice='If two have the same name, open the one to export in Source and use --port'
+                          if args.scenario in names else 'Choose one with --scenario NAME') from e
+
+
+def _check_scenario(v, wanted):
+    '''Refuse to go on with a scenario that Source chose and the user didn\'t.'''
+    if wanted is not None:
+        opened = _query('scenario.Name', v.model.get, 'scenario.Name')
+        if opened != wanted:
+            raise BundleError('Source opened the scenario %s, not %s' % (opened, wanted))
+        return
+    # The names in the project file can be missing
+    names = v.model.simplify_response(_query(
+        'scenarios', v.model._safe_run, v.model._init_script() + SCENARIOS_SCRIPT)['Response'])
+    if len(names) > 1:
+        raise _several_scenarios(names, 'Their names can\'t be read from the project file, so open the one to export in '
+                                        'Source and use --port')
+
+
 def _run(args):
+    '''Export as the arguments say. Returns the zip file's path.'''
     folder = Path(args.out).absolute().parent
     if not folder.is_dir():
-        raise BundleError('The folder %s doesn\'t exist' % folder)
+        raise BundleError('The folder %s doesn\'t exist' % (folder.name or folder))
+    _check_out(Path(args.out), args.project)
     if args.port is not None:
-        return _export(args.port, args)
+        return _export(veneer.Veneer(port=args.port), args)
 
     for path in (args.project, args.veneer_exe):
         if not os.path.isfile(path):
-            raise BundleError('There is no file %s' % path)
-    processes, ports = manage.start(
-        os.path.abspath(args.project), n_instances=1, ports=DEFAULT_PORT, veneer_exe=args.veneer_exe,
-        quiet=True, script=True, startup_timeout=3600, return_log_paths=False)[:2]
+            raise BundleError('There is no file %s' % os.path.basename(path))
+    scenario = _scenario_to_open(args)
+    # The version is for finding the copy of the project that Source leaves, to delete it
+    process = start_source(args.veneer_exe, args.project, scenario=scenario,
+                           version=_file_version(Path(args.veneer_exe).absolute().with_name('RiverSystem.dll')))
     try:
-        return _export(ports[0], args)
+        try:
+            process.wait()
+        except SourceStartError as e:
+            logger.debug('Output of Source and Veneer:\n%s', '\n'.join(e.output))
+            raise BundleError('Source couldn\'t open the project: %s' % (
+                _reason(e) or 'it stopped without giving a reason')) from e
+        v = process.client()
+        _check_scenario(v, args.scenario)
+        return _export(v, args)
     finally:
         try:
-            manage.kill_all_now(processes)
+            process.stop()
         except Exception as e:
             # That mustn't hide how the export ended
-            logger.warning('Could not stop Source, so it may still be running: %s', e)
+            logger.debug('Could not stop Source', exc_info=True)
+            logger.warning('Could not stop Source, so it may still be running (process %d): %s', process.pid, _reason(e))
+
+
+def _exported_scenario(out):
+    with zipfile.ZipFile(str(out)) as z:
+        return json.loads(z.read('run_config.json').decode('utf-8'))['scenario']
 
 
 def main(argv=None):
@@ -1031,16 +1231,20 @@ def main(argv=None):
             parser.error('--with-results needs --project: it would change the settings and clear the runs of an open project')
         if args.veneer_exe:
             parser.error('--veneer-exe is only used with --project')
+        if args.scenario is not None:
+            parser.error('--scenario is only used with --project. --port exports the scenario open in Source')
     elif not args.veneer_exe:
         parser.error('--project needs --veneer-exe')
 
     logging.basicConfig(format='%(levelname)s: %(message)s', level=logging.WARNING)
     logger.setLevel(logging.INFO)
     try:
-        print('Wrote %s' % _run(args))
+        out = _run(args)
+        print('Wrote %s, from the scenario %s' % (out, _exported_scenario(out)))
         return 0
     except Exception as e:
-        message = str(e) if isinstance(e, BundleError) else '%s: %s' % (type(e).__name__, e)
+        logger.debug('The export failed', exc_info=True)
+        message = str(e) if isinstance(e, BundleError) else '%s: %s' % (type(e).__name__, _reason(e))
         print('Export failed: ' + ' '.join(message.split()), file=sys.stderr)
         return 1
 

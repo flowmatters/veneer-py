@@ -6,11 +6,11 @@ added after them. The others leave their answer in result. A %s or %d takes a va
 of the input set, so in those scripts a % of the script's own is written %%.
 '''
 
-# Defines unknown_plugin_models(): the types of the scenario's plugin models that aren't part of Source
-# itself. Some are saved with the project. Others, the runtime ones, each plugin adds to every open
-# project, and so does Source. Source's own only record, report, hold settings, or take or use
-# snapshots, apart from the input sets' changes, which START_CHANGES_SCRIPT looks at. Names are from
-# Source 6.10, except as noted
+# Defines unknown_plugin_models(): the scenario's plugin models that aren't part of Source itself. Some
+# are saved with the project. Others, the runtime ones, each plugin adds to every open project, and so
+# does Source. Source's own only record, report, hold settings, or take or use snapshots, apart from
+# the input sets' changes, which START_CHANGES_SCRIPT looks at. Names are from Source 6.10, except as
+# noted
 PLUGIN_MODELS_SCRIPT = '''
 source_plugin_models = ['Source.Debugger.DebuggerConfigurationManager'] + ['RiverSystem.' + name for name in (
     # Saved with the project
@@ -23,11 +23,15 @@ source_plugin_models = ['Source.Debugger.DebuggerConfigurationManager'] + ['Rive
     'Metadata.UI.RunLog.RunLogCollector', 'Nodes.MultiConnector.Managers.MultiConnectorManager',
     'Simulation.AnalysisTypes.CalibrationObjectiveElementsRecorderSetSource',
     # The names of two of them in 5.16 to 5.50
-    'Metadata.RunLog.RunLogCollector', 'Operations.TabularColumnFormatting.OperationsDynamicRecorderSet')]
+    'Metadata.RunLog.RunLogCollector', 'Operations.TabularColumnFormatting.OperationsDynamicRecorderSet',
+    # A plugin that comes with Source. It only adds up the constituents that a run reports
+    'Plugins.ConstituentTotaliser.ConstituentTotaliser')]
 
 def unknown_plugin_models():
-    names = [m.GetType().FullName for m in scenario.AllPluginDataModels]
-    return [name for name in names if name not in source_plugin_models]
+    return [m for m in scenario.AllPluginDataModels if m.GetType().FullName not in source_plugin_models]
+
+def plugin_of(target):
+    return target.GetType().Assembly.GetName().Name
 '''
 
 # Defines find_owner(object): [kind, position among the functional units or links, name].
@@ -41,6 +45,10 @@ def unknown_plugin_models():
 # only be said if everything that could have one was looked at, so it depends on every element
 # and model being of a type listed here: these hold no such model except where the script looks.
 # Any other type, eg from a plugin, makes the kind other.
+#
+# The scenario's own plugin models that aren't part of Source are reported to the user, as what they
+# do isn't known. So they don't make the kind other: it is plugin for something of theirs, and unsure
+# for a model that would be replaced, but that one of them might use.
 OWNERS_SCRIPT = PLUGIN_MODELS_SCRIPT + '''
 import RiverSystem.AbstractFlowRouting as AbstractFlowRouting
 import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
@@ -72,7 +80,7 @@ def each(target, name):
 
 # Plugins can also add models of their own in the PluginDataModels, GroundWaterModels and
 # ForecastModel below
-unknown += unknown_plugin_models()
+plugin_models = unknown_plugin_models()
 
 network = scenario.Network
 for element in network.ConstituentsManagement.Elements:
@@ -143,11 +151,16 @@ def find_owner(usage):
     if target in owners:
         return owners[target]
     name = usage.Name or 'an object of type ' + target.GetType().FullName
+    if any(target is m for m in plugin_models):
+        return ['plugin', -1, name]
     if not isinstance(target, (RainfallRunoffModel, AbstractFlowRouting)):
+        # With an unknown element or model, it could belong to that instead
+        if not unknown and plugin_of(target) in [plugin_of(m) for m in plugin_models]:
+            return ['plugin', -1, name]
         return ['other', -1, name]
     if unknown:
         return ['other', -1, name + ' (not found in the model, but ' + unknown[0] + ' might use it)']
-    return ['replaced', -1, name]
+    return ['unsure' if plugin_models else 'replaced', -1, name]
 
 def property_of(usage):
     ri = usage.ReflectedItem
@@ -298,11 +311,11 @@ def is_storage_routing(routing):
 '''
 
 # Lists what Source changes in the model when a run starts, which the saved values don't show, as
-# [kind, name, count of changes or type of model]. The kinds are
+# [kind, name, count of changes, type of model or plugin]. The kinds are
 #   typed, file: changes in the input set, or one it inherits from, typed in or read from a file
 #   missing, unreadable: that input set's file isn't there, or its changes can't be read
 #   snapshot, operations: the run starts from a saved state, or uses operations data
-#   plugin: a plugin's model, which could act during a run, on what can't be told
+#   plugin: a plugin's model, named by its type, which could act during a run, on what can't be told
 #   catchment, link, groundwater: a catchment has a model of its own, or a link has one from a
 #     plugin or for groundwater. These act in each time step, and no table states them. A run uses
 #     a link's groundwater model only if it is the active one and the routing is storage routing
@@ -368,8 +381,8 @@ for link in scenario.Network.Links:
     if link.ActiveGroundwaterModel is not None and is_storage_routing(link.FlowRouting):
         add_models('groundwater', link, [link.ActiveGroundwaterModel])
 
-for name in unknown_plugin_models():
-    result.append(['plugin', name, 0])
+for m in unknown_plugin_models():
+    result.append(['plugin', m.GetType().FullName, plugin_of(m)])
 '''
 
 # Lists the settings saved with the project that change the flow in a run and that no table states, as
@@ -520,6 +533,11 @@ for name, config in (('RunResultsExportConfiguration', scenario.GetScenarioConfi
         config.AutoExport = False
         if config.AutoExport:
             result.append(name)
+'''
+
+# Lists the names of the project's scenarios, in order
+SCENARIOS_SCRIPT = '''
+result = [s.ScenarioName for s in scenario.RiverSystemProject.GetRSScenarios()]
 '''
 
 # Lists each gauge as [its position among the nodes, name, UnaccountedDifferenceMode as text].
