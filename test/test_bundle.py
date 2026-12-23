@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import pickle
 import re
 import sys
 import tempfile
@@ -1686,6 +1687,67 @@ def test_elements_with_the_same_kind_of_model_are_listed_together(stub, tmp_path
         ['groundwater', 'Reach 1', 'Example.Flux'], ['plugin', 'Example.Plugin', 0]]
     with pytest.raises(BundleError, match='catchments Upper, Lower .*Example.Model.*link Reach 1.*Example.Flux'):
         extract(stub, tmp_path)
+
+
+# --- Refusals with several problems
+
+
+# What the stub is given, and the message: what comes before the problems, each of them, and what follows
+SEVERAL_PROBLEMS = [
+    ('other_uses', [['time series', 'other', -1, 'node A; B', 'GaugingFlow', 'rain/rain', True],
+                    ['function', 'other', -1, 'catchment A', 'area', '$g', True]],
+     "The project can't be exported completely (2 problem(s))",
+     ["GaugingFlow of node A; B: time series rain/rain is on something the export doesn't cover",
+      "area of catchment A: function $g is on something the export doesn't cover"], ''),
+    ('start_changes', [['link', 'Reach 1; lower', 'Example.Model'], ['snapshot', '', 0]],
+     "Source would change the model when a run starts, so the exported values might not be the ones a run uses",
+     ['the run is set to start from a snapshot (a saved state). Turn that off in Source',
+      "link Reach 1; lower has a model from a plugin (Example.Model), which can change the link during a run. The export "
+      "can't include it. If the model isn't needed, remove it and save the project under a new name"], ''),
+    ('unstated', [['losses', 'link 1; upper'], ['unit off', 'A / Crop'], ['losses', 'link 2']],
+     "The project has settings that the export can't include, and that change the flow in a run or prevent one",
+     ['links with losses or gains that depend on the flow: link 1; upper, link 2',
+      'functional units that are switched off, which give no runoff: A / Crop'],
+     '. If the model can do without them, change them in Source and save the project under a new name')]
+
+
+def _refusal(stub, dest, name, value):
+    setattr(stub, name, value)
+    with pytest.raises(BundleError) as e:
+        extract(stub, dest)
+    return e.value
+
+
+@pytest.mark.parametrize('name,value,before,problems,after', SEVERAL_PROBLEMS)
+def test_the_message_holds_every_problem(stub, tmp_path, name, value, before, problems, after):
+    assert str(_refusal(stub, tmp_path, name, value)) == before + ': ' + '; '.join(problems) + after
+
+
+@pytest.mark.parametrize('name,value,before,problems,after', SEVERAL_PROBLEMS)
+def test_problems_can_be_shown_one_by_one(stub, tmp_path, name, value, before, problems, after):
+    error = _refusal(stub, tmp_path, name, value)
+    assert error.problems == problems
+    assert error.summary == before + after          # with any advice, so that it isn't lost
+
+
+def test_an_error_with_one_message_has_no_list_of_problems():
+    with pytest.raises(BundleError) as e:
+        raise BundleError('One; message') from ValueError('cause')
+    assert str(e.value) == e.value.summary == 'One; message' and e.value.args == ('One; message',)
+    assert e.value.problems == [] and isinstance(e.value.__cause__, ValueError)
+
+
+class LocalError(BundleError):
+    pass
+
+
+@pytest.mark.parametrize('kind', [BundleError, LocalError])
+@pytest.mark.parametrize('options', [{}, {'problems': ['a; b', 'c'], 'advice': 'Do this'}])
+def test_an_error_can_be_pickled(kind, options):
+    error = kind('Refused', **options)
+    again = pickle.loads(pickle.dumps(error))
+    assert type(again) is kind and str(again) == str(error)
+    assert (again.summary, again.problems) == (error.summary, error.problems)
 
 
 # --- Settings that no table states
