@@ -130,6 +130,34 @@ It also stops if Source or Veneer gives an incomplete answer, such as values for
 
 Source can keep the time series and functions of a runoff or routing model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
 
+## Starting Source from another program
+
+`veneer.manage.start` suits scripts and notebooks. For a program with a window or commands of its own, two modules (Windows only) open a project without the user opening Source:
+
+```python
+from veneer.source_install import find_installs, make_merged_copy, read_project
+from veneer.source_process import scenario_argument, start_source
+
+project = read_project('ExampleProject.rsproj')     # the version it was saved in, its scenarios and plugins
+source = find_installs()[0]
+copy = make_merged_copy(source.path, veneer_folder, folder_for_copies)
+try:
+    process = start_source(copy.exe, project.path, version=source.version,
+                           scenario=scenario_argument('Scenario 1', project.scenarios))
+    try:
+        process.wait()          # no time limit. process.stop() in another thread ends it
+        v = process.client()
+    finally:
+        process.stop()
+finally:
+    copy.close()
+```
+
+* `veneer_folder` holds a build of Veneer for that version of Source, with its command line program.
+* The merged copy is temporary, about 400 MB, and links to Source's subfolders where it can. Source's own folder isn't changed. Call `remove_leftover_copies(folder_for_copies)` when your program starts, to clear up after one that was killed.
+* The project is opened where it is, and VeneerCmd runs with scripts allowed, on this computer only. It ends when your program does, even if that is killed.
+* If Source can't open the project, `wait` raises `SourceStartError` with the reason. Nothing is printed.
+
 ## Documentation and Training
 
 Reference docs are at [https://flowmatters.github.io/veneer-py](https://flowmatters.github.io/veneer-py).
