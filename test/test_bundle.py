@@ -1236,6 +1236,18 @@ class Gauge(NodeModel):
     type_name = 'RiverSystem.Nodes.Gauge.GaugeNodeModel'
 
 
+# What every scenario has in Source 6.10: two that are saved with it, and those that Source adds itself
+SOURCE_PLUGIN_MODELS = ['RiverSystem.' + name for name in (
+    'ScenarioSets.RecorderSets.RecorderSetManager', 'ScenarioExplorer.ParameterSet.ParameterSetManager',
+    'Utils.RecorderPlugin', 'SnapshotManagement.ScenarioSnapshotManager', 'Results.ResultsExporter',
+    'Operations.TabularColumnFormatting.TabularEditor.Recording.OperationsDynamicRecorderSet',
+    'Management.ExpressionBuilder.CustomFunctionProvider', 'Catchments.ReportingRegionDataCollector',
+    'Metadata.RunMetaDataCollector', 'Metadata.Calibration.CalibrationRunResultsCollector',
+    'Metadata.UI.RunLog.RunLogCollector', 'Nodes.MultiConnector.Managers.MultiConnectorManager',
+    'Simulation.AnalysisTypes.CalibrationObjectiveElementsRecorderSetSource',
+)] + ['Source.Debugger.DebuggerConfigurationManager']
+
+
 class SourceScenario:
     """One catchment, functional unit and link, and two nodes."""
 
@@ -1249,9 +1261,7 @@ class SourceScenario:
         self.nodes = [SourceObject('RiverSystem.Node', Name=n, NodeModel=m, FlowPartitioning=None)
                       for n, m in (('Top', NodeModel()), ('Outlet', Gauge()))]
         self.nodes[1].NodeModel.ForecastModel = SourceObject('RiverSystem.Operations.ForecastModels.TrendForecastModel')
-        # Every scenario has these two
-        self.plugins = [SourceObject('RiverSystem.ScenarioSets.RecorderSets.RecorderSetManager'),
-                        SourceObject('RiverSystem.ScenarioExplorer.ParameterSet.ParameterSetManager')]
+        self.plugins = [SourceObject(name) for name in SOURCE_PLUGIN_MODELS]
         self.elements = []
 
     def owner(self, target, monkeypatch, name=None):
@@ -1274,7 +1284,7 @@ class SourceScenario:
         network = SourceObject(
             Nodes=self.nodes, Links=[self.link], Catchments=[self.catchment],
             FunctionManager=SourceObject(Variables=[]), ConstituentsManagement=SourceObject(Elements=self.elements))
-        variables = {'scenario': SourceObject(Network=network, PluginDataModels=self.plugins)}
+        variables = {'scenario': SourceObject(Network=network, AllPluginDataModels=self.plugins)}
         exec(veneer.bundle_scripts.OWNERS_SCRIPT, variables)
         return variables['find_owner'](SourceObject(Name=name, ReflectedItem=SourceObject(TargetObject=target)))
 
@@ -1654,8 +1664,18 @@ def test_other_changes_at_the_start_of_a_run_are_found():
     assert _start_changes(sets, 'Dry', snapshot=True) == [['snapshot', '', 0]]
     assert _start_changes(sets, 'Dry', operations=True) == [['operations', '', 0]]
     assert _start_changes(sets, 'Dry', snapshot=None, operations=None) == []
-    plugins = [SourceObject('Example.' + n, interfaces=[n]) for n in ('IPluginRunStart`1', 'IPluginFinalise`1')]
-    assert _start_changes(sets, 'Dry', plugins=plugins) == [['plugin', 'Example.IPluginRunStart`1', 0]]
+
+
+def test_any_plugin_model_that_is_not_of_source_itself_is_found():
+    sets = {'Dry': ([], False, None, False)}
+    # Not only those with a method that a run calls: another could still act, eg on an event
+    unknown = [SourceObject('Example.Acts', interfaces=['IPluginRunStart`1']), SourceObject('Example.Other')]
+    assert _start_changes(sets, 'Dry', plugins=unknown) == [['plugin', 'Example.Acts', 0], ['plugin', 'Example.Other', 0]]
+    # The last two names are from before Source 6
+    own = [SourceObject(name, interfaces=['IPluginStep`1']) for name in SOURCE_PLUGIN_MODELS[2:] + [
+        'RiverSystem.Metadata.RunLog.RunLogCollector',
+        'RiverSystem.Operations.TabularColumnFormatting.OperationsDynamicRecorderSet']]
+    assert _start_changes(sets, 'Dry', plugins=own) == []
 
 
 def _link(name, models=(), active=None, plugins=(), routing=Routing()):

@@ -67,7 +67,7 @@ Saved properties that aren't listed are exported as they are, are part of a sett
 | `SelectedInputSet` | exported; refused if it holds changes to the model | a run applies the changes. It uses the data of the topmost input set |
 | `SnapshotRunningConfiguration`, `SnapshotContainer` | refused if the run starts from a snapshot | taking snapshots only records |
 | `_operationsMaster`, `OperationsForecastManager` | refused if river operations are on | can replace inputs |
-| `PluginDataModels` | refused if a model that isn't part of Source acts in a run | what it changes isn't known |
+| `PluginDataModels`, and `RuntimePluginDataModels`, which isn't saved | refused if a model isn't part of Source itself | what it changes in a run isn't known. `PLUGIN_MODELS_SCRIPT` lists Source's own |
 | `NumberOfRuns` | no effect | only for analyses of several runs |
 | `RunSeparateNetworksInParallel`, `ProcessCatchmentsInParallel`, `ProcessWaterUserOrdersInParallel` | no effect | same calculations |
 | `StorageStrategy`, `WeirStrategy` | no effect | storages and weirs only |

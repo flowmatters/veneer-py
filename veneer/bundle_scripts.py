@@ -6,6 +6,30 @@ added after them. The others leave their answer in result. A %s or %d takes a va
 of the input set, so in those scripts a % of the script's own is written %%.
 '''
 
+# Defines unknown_plugin_models(): the types of the scenario's plugin models that aren't part of Source
+# itself. Some are saved with the project. Others, the runtime ones, each plugin adds to every open
+# project, and so does Source. Source's own only record, report, hold settings, or take or use
+# snapshots, apart from the input sets' changes, which START_CHANGES_SCRIPT looks at. Names are from
+# Source 6.10, except as noted
+PLUGIN_MODELS_SCRIPT = '''
+source_plugin_models = ['Source.Debugger.DebuggerConfigurationManager'] + ['RiverSystem.' + name for name in (
+    # Saved with the project
+    'ScenarioExplorer.ParameterSet.ParameterSetManager', 'ScenarioSets.RecorderSets.RecorderSetManager',
+    # Runtime
+    'Utils.RecorderPlugin', 'SnapshotManagement.ScenarioSnapshotManager', 'Results.ResultsExporter',
+    'Operations.TabularColumnFormatting.TabularEditor.Recording.OperationsDynamicRecorderSet',
+    'Management.ExpressionBuilder.CustomFunctionProvider', 'Catchments.ReportingRegionDataCollector',
+    'Metadata.RunMetaDataCollector', 'Metadata.Calibration.CalibrationRunResultsCollector',
+    'Metadata.UI.RunLog.RunLogCollector', 'Nodes.MultiConnector.Managers.MultiConnectorManager',
+    'Simulation.AnalysisTypes.CalibrationObjectiveElementsRecorderSetSource',
+    # The names of two of them in 5.16 to 5.50
+    'Metadata.RunLog.RunLogCollector', 'Operations.TabularColumnFormatting.OperationsDynamicRecorderSet')]
+
+def unknown_plugin_models():
+    names = [m.GetType().FullName for m in scenario.AllPluginDataModels]
+    return [name for name in names if name not in source_plugin_models]
+'''
+
 # Defines find_owner(object): [kind, position among the functional units or links, name].
 #
 # The kind is runoff, routing or link for the objects the exported tables cover, and gauge for
@@ -17,7 +41,7 @@ of the input set, so in those scripts a % of the script's own is written %%.
 # only be said if everything that could have one was looked at, so it depends on every element
 # and model being of a type listed here: these hold no such model except where the script looks.
 # Any other type, eg from a plugin, makes the kind other.
-OWNERS_SCRIPT = '''
+OWNERS_SCRIPT = PLUGIN_MODELS_SCRIPT + '''
 import RiverSystem.AbstractFlowRouting as AbstractFlowRouting
 import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
 import TIME.Models.RainfallRunoffModel as RainfallRunoffModel
@@ -46,11 +70,9 @@ def other(target, name):
 def each(target, name):
     return getattr(target, name, None) or []
 
-# Plugins can add models of their own in the PluginDataModels, GroundWaterModels and ForecastModel
-# below. These two are part of Source
-for model in each(scenario, 'PluginDataModels'):
-    check(model, 'RiverSystem.ScenarioSets.RecorderSets.RecorderSetManager',
-          'RiverSystem.ScenarioExplorer.ParameterSet.ParameterSetManager')
+# Plugins can also add models of their own in the PluginDataModels, GroundWaterModels and
+# ForecastModel below
+unknown += unknown_plugin_models()
 
 network = scenario.Network
 for element in network.ConstituentsManagement.Elements:
@@ -280,7 +302,7 @@ def is_storage_routing(routing):
 #   typed, file: changes in the input set, or one it inherits from, typed in or read from a file
 #   missing, unreadable: that input set's file isn't there, or its changes can't be read
 #   snapshot, operations: the run starts from a saved state, or uses operations data
-#   plugin: a plugin acts during a run, on what can't be told
+#   plugin: a plugin's model, which could act during a run, on what can't be told
 #   catchment, link, groundwater: a catchment has a model of its own, or a link has one from a
 #     plugin or for groundwater. These act in each time step, and no table states them. A run uses
 #     a link's groundwater model only if it is the active one and the routing is storage routing
@@ -288,7 +310,7 @@ def is_storage_routing(routing):
 # GetInstructions gives the lines a run applies. Lines starting with // are comments. The changes
 # of the parent input set count even if they aren't linked to this set's: Source 6.10 then leaves
 # them out of a run, but they would be linked again if the set were edited.
-START_CHANGES_SCRIPT = STORAGE_ROUTING_SCRIPT + '''
+START_CHANGES_SCRIPT = PLUGIN_MODELS_SCRIPT + STORAGE_ROUTING_SCRIPT + '''
 input_set = [s for s in scenario.Network.InputSets if s.Name == %s][0]
 result = []
 seen = []
@@ -323,8 +345,7 @@ def look_in_set(s):
             look_in_entry(entry)
     look_in_set(s.ParentInputSet)
 
-models = list(scenario.AllPluginDataModels)
-entries = [entry for m in models
+entries = [entry for m in scenario.AllPluginDataModels
            if m.GetType().FullName == 'RiverSystem.ScenarioExplorer.ParameterSet.ParameterSetManager'
            for entry in m.ParameterSets]
 look_in_set(input_set)
@@ -347,18 +368,8 @@ for link in scenario.Network.Links:
     if link.ActiveGroundwaterModel is not None and is_storage_routing(link.FlowRouting):
         add_models('groundwater', link, [link.ActiveGroundwaterModel])
 
-# The part of Source itself that acts during a run. Apart from the input sets' changes, seen
-# above, it only records or reports, or takes or uses snapshots
-known = ['RiverSystem.' + name for name in (
-    'ScenarioExplorer.ParameterSet.ParameterSetManager', 'ScenarioSets.RecorderSets.RecorderSetManager',
-    'Utils.RecorderPlugin', 'SnapshotManagement.ScenarioSnapshotManager',
-    'Management.ExpressionBuilder.CustomFunctionProvider', 'Catchments.ReportingRegionDataCollector',
-    'Metadata.RunMetaDataCollector', 'Metadata.Calibration.CalibrationRunResultsCollector')]
-acts = ['IPlugin' + name + '`1' for name in (
-    'PreInitialise', 'Initialise', 'RunStart', 'BeforeStep', 'Step', 'AfterStep')]
-for m in models:
-    if m.GetType().FullName not in known and any(i.Name in acts for i in m.GetType().GetInterfaces()):
-        result.append(['plugin', m.GetType().FullName, 0])
+for name in unknown_plugin_models():
+    result.append(['plugin', name, 0])
 '''
 
 # Lists the settings saved with the project that change the flow in a run and that no table states, as

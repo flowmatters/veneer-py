@@ -278,7 +278,7 @@ class BundleExtractor(SourceExtractor):
                 advice='If the model can do without them, change them in Source and save the project under a new name')
 
     def _check_plugins(self, names):
-        '''Refuse a project with plugin models, given by name, that act during a run in unknown ways.'''
+        '''Refuse a project with plugin models, given by name, that could act during a run in unknown ways.'''
         if names:
             message = ('The export can\'t tell what these plugin models change during a run, so the exported values '
                        'might not be the ones a run uses: %s. If they aren\'t needed, remove them from the project, or '

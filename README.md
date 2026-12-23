@@ -96,7 +96,7 @@ The exported values must be the ones a run in Source would use, so what happens 
 * the current input set, or one it inherits from, holds changes to the model, typed in or read from a file, or its file is missing or can't be read;
 * the run starts from a snapshot;
 * the scenario is set up for river operations;
-* a plugin that isn't part of Source itself acts during a run. Remove its model from the project, or open the project in a Source without that plugin;
+* a plugin that isn't part of Source itself has added a model to the project, or adds one to every project it is loaded with, as it could act during a run. Remove the model from the project, or open the project in a Source without that plugin;
 * a catchment has a catchment model, or a link has a model from a plugin;
 * a link with storage routing has an active groundwater model, including Source's own. It moves water between the link and the groundwater, which changes the flow. Groundwater models that a run doesn't use don't matter.
 
