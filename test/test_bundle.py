@@ -251,7 +251,9 @@ class StubVeneer:
         self.network_json = {'type': 'FeatureCollection', 'features': [
             {'id': '/network/link/0', 'type': 'Feature', 'geometry': None,
              'properties': {'name': 'link 1', 'feature_type': 'link',
-                            'from_node': '/network/nodes/0', 'to_node': '/network/nodes/1'}}]}
+                            'from_node': '/network/nodes/0', 'to_node': '/network/nodes/1'}}] + [
+            {'id': '/network/catchments/%s' % name, 'type': 'Feature', 'geometry': None,
+             'properties': {'name': name, 'feature_type': 'catchment'}} for name in ('A', 'B')]}
         self.input_sets = [DEFAULT]
         self.selected = DEFAULT
         self.sets_without_data = []
@@ -455,6 +457,35 @@ def read(folder, name, **kwargs):
 def test_network_is_written_as_returned(stub, tmp_path):
     extract(stub, tmp_path)
     assert json.loads((tmp_path/'network.json').read_text()) == stub.network_json
+
+
+def _without_subcatchments(stub):
+    stub.network_json['features'] = [
+        f for f in stub.network_json['features'] if f['properties']['feature_type'] != 'catchment']
+    for rows in (stub.areas, stub.runoff, stub.generation):
+        rows.clear()
+
+
+def test_an_empty_scenario_is_refused(stub, tmp_path):
+    _without_subcatchments(stub)
+    stub.network_json['features'].clear(); stub.links.clear(); stub.transport.clear(); stub.series.clear()
+    with pytest.raises(BundleError, match='Scenario 1, has no model to export: it is empty'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_scenario_without_subcatchments_is_refused(stub, tmp_path):
+    _without_subcatchments(stub)
+    with pytest.raises(BundleError, match='Scenario 1, has no catchment model to export: .* no subcatchments'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(tmp_path.iterdir())
+
+
+def test_subcatchments_without_runoff_models_are_exported(stub, tmp_path):
+    for row in stub.runoff:
+        row.model, row.series, row.functions = None, {}, {}
+    extract(stub, tmp_path)
+    assert read(tmp_path, 'runoff_models')['model'].isna().all()
 
 
 def test_units_and_constituents_are_listed(stub, tmp_path):

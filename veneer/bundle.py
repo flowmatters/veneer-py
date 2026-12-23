@@ -651,6 +651,10 @@ class BundleExtractor(SourceExtractor):
         self.current_dest = self.dest
         self._ensure()
 
+        self.progress('Getting the network')
+        self.network = _query('network', self.v.retrieve_json, '/network')
+        self._check_has_model()
+
         self.progress('Getting data sources')
         self.data_sources = _query('data_sources', self.v.data_sources)
         self.input_set = self._current_input_set()
@@ -674,6 +678,16 @@ class BundleExtractor(SourceExtractor):
         # Without the time in the compressed file, so an unchanged project gives the same files
         self._ensure()
         df.to_csv(os.path.join(self.current_dest, fn + '.csv.gz'), compression={'method': 'gzip', 'mtime': 0})
+
+    def _check_has_model(self):
+        '''Refuse a scenario without subcatchments, as only catchment models can be imported.'''
+        features = self.network['features']
+        if any(f['properties'].get('feature_type') == 'catchment' for f in features):
+            return
+        raise BundleError('The open scenario, %s, has no %s. If the model is in another scenario, open that one' % (
+            _query('scenario.Name', self.v.model.get, 'scenario.Name'),
+            'catchment model to export: it has nodes or links, but no subcatchments' if features
+            else 'model to export: it is empty'))
 
     def _current_input_set(self):
         model = self.v.model
@@ -945,7 +959,7 @@ class BundleExtractor(SourceExtractor):
 
         self.write_json('constituents', constituents)
         self.write_json('fus', _without_repeats(fus))
-        self.write_json('network', _query('network', self.v.retrieve_json, '/network'))
+        self.write_json('network', self.network)
         self.write_csv('fu_areas', self._functional_unit_areas(catchments.functional_units))
 
     def _functional_unit_areas(self, units):
