@@ -108,6 +108,7 @@ The exported values must be the ones a run in Source would use, so what happens 
 
 **Parts of the model the export can't describe.** It stops if:
 
+* the open scenario is empty, or has no subcatchments. Ockwa imports catchment models only;
 * a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
 * a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model, or on a property that isn't an input or parameter of its runoff or routing model;
 * several time series, or several functions, are on one property;
