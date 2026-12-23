@@ -2429,6 +2429,22 @@ def test_command_stops_what_it_started_after_a_failure(stub, started, tmp_path, 
     assert 'Source said no' in capsys.readouterr().err and not (tmp_path/'m.zip').exists()
 
 
+def test_a_failure_to_stop_source_does_not_hide_how_the_export_ended(stub, started, tmp_path, monkeypatch, capsys, caplog):
+    def cannot_stop(processes):
+        raise OSError('Access is denied')
+    monkeypatch.setattr(veneer.manage, 'kill_all_now', cannot_stop)
+
+    assert main(_project_args(tmp_path)) == 0
+    assert 'Wrote' in capsys.readouterr().out and (tmp_path/'m.zip').exists()
+    record, = [r for r in caplog.records if r.levelname == 'WARNING']
+    assert record.name == 'veneer.bundle'
+    assert 'Could not stop Source' in record.getMessage() and 'Access is denied' in record.getMessage()
+
+    caplog.clear(); stub.fail('tabulate_inputs')
+    assert main(_project_args(tmp_path)) == 1
+    assert 'Source said no' in capsys.readouterr().err and 'Could not stop Source' in caplog.text
+
+
 def test_command_uses_an_open_project_without_stopping_it(started, tmp_path):
     assert main(['--port', '9950', '--out', str(tmp_path/'m.zip'), '--model-name', 'Trial']) == 0
     assert started == [('connect', 9950)]

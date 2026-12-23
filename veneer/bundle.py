@@ -1015,7 +1015,11 @@ def _run(args):
     try:
         return _export(ports[0], args)
     finally:
-        manage.kill_all_now(processes)
+        try:
+            manage.kill_all_now(processes)
+        except Exception as e:
+            # That mustn't hide how the export ended
+            logger.warning('Could not stop Source, so it may still be running: %s', e)
 
 
 def main(argv=None):
