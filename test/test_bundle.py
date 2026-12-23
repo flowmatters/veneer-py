@@ -26,6 +26,7 @@ import pytest
 
 import veneer
 import veneer.bundle
+import veneer.bundle_scripts
 import veneer.manage
 from veneer.bundle import BundleError, BundleExtractor, main
 from veneer.server_side import VeneerNetworkElementActions
@@ -497,7 +498,7 @@ def test_units_and_constituents_are_listed(stub, tmp_path):
 
 def test_changes_to_a_project_are_recognised():
     scripts = {name: re.sub('%[sd%]', lambda m: '%' if m.group() == '%%' else '1', value)
-               for name, value in vars(veneer.bundle).items() if name.endswith('_SCRIPT')}
+               for name, value in vars(veneer.bundle_scripts).items() if name.endswith('_SCRIPT')}
     assert {name for name, script in scripts.items() if _changes_the_project(script)} == {'RELOAD_SCRIPT', 'STOP_SAVING_SCRIPT'}
     assert _changes_the_project('scenario.Network.ResetAssuranceManager()')
     assert _changes_the_project('x = scenario.GetScenarioConfiguration[CatchmentsConfiguration]()')    # adds a missing one
@@ -621,7 +622,7 @@ def _runoff_entry(monkeypatch, configurations, default=True, routing=()):
             return SourceObject(GetField=lambda name, flags: held if name == '_scenarioConfigurations' else None)
     links = [SourceObject(DisplayName='link %d' % i, FlowRouting=t and SourceObject(t)) for i, t in enumerate(routing)]
     variables = {'scenario': Scenario(Network=SourceObject(Links=links))}
-    exec(veneer.bundle.RUNOFF_ENTRY_SCRIPT, variables)
+    exec(veneer.bundle_scripts.RUNOFF_ENTRY_SCRIPT, variables)
     return variables['result']
 
 
@@ -908,7 +909,7 @@ def test_the_column_is_checked_in_the_item_source_uses(column, same):
     variables = {
         'network': SourceObject(InputSets=[current], DataManager=manager, FunctionManager=SourceObject(Functions=[])),
         'find_owner': lambda usage: ['runoff', 0, 'A'], 'property_of': lambda usage: 'pet', 'path_of': lambda g: 'rain'}
-    exec(veneer.bundle.USES_SCRIPT % "'Dry'", variables)
+    exec(veneer.bundle_scripts.USES_SCRIPT % "'Dry'", variables)
     assert variables['result'] == [['time series', 'runoff', 0, 'A', 'pet', 'rain/rain', same, '0/0']]
 
 
@@ -1198,7 +1199,7 @@ def test_leftovers_do_not_hide_other_problems(stub, tmp_path):
 
 
 def test_nothing_changes_or_advises_changing_the_uses_in_a_project():
-    text = open(veneer.bundle.__file__, encoding='utf-8').read()
+    text = ''.join(Path(m.__file__).read_text(encoding='utf-8') for m in (veneer.bundle, veneer.bundle_scripts))
     assert 'RemoveUsage' not in text and 'clear_leftover' not in text
 
 
@@ -1274,7 +1275,7 @@ class SourceScenario:
             Nodes=self.nodes, Links=[self.link], Catchments=[self.catchment],
             FunctionManager=SourceObject(Variables=[]), ConstituentsManagement=SourceObject(Elements=self.elements))
         variables = {'scenario': SourceObject(Network=network, PluginDataModels=self.plugins)}
-        exec(veneer.bundle.OWNERS_SCRIPT, variables)
+        exec(veneer.bundle_scripts.OWNERS_SCRIPT, variables)
         return variables['find_owner'](SourceObject(Name=name, ReflectedItem=SourceObject(TargetObject=target)))
 
 
@@ -1512,10 +1513,10 @@ def _run_reload(monkeypatch, error=None, exists=True, flags=(True,), used=(True,
     monkeypatch.setitem(sys.modules, 'System', SourceObject(IO=system))
     monkeypatch.setitem(sys.modules, 'System.IO', system)
     variables = {'scenario': scenario}
-    exec(veneer.bundle.USED_ITEMS_SCRIPT % repr('Dry'), variables)
+    exec(veneer.bundle_scripts.USED_ITEMS_SCRIPT % repr('Dry'), variables)
     top, ((name, used_item, ignored, reloads),) = variables['result']
     assert (top, name, used_item, ignored) == ('Dry', 'rain', 0, [])
-    exec(veneer.bundle.RELOAD_SCRIPT % (repr('Dry'), 0), variables)
+    exec(veneer.bundle_scripts.RELOAD_SCRIPT % (repr('Dry'), 0), variables)
     assert calls in ([], [(scenario, input_set, True, None, 'D:\\models\\')])
     assert reloads == (variables['result'] != ['unchanged', 0])
     return variables['result'], len(calls)
@@ -1575,7 +1576,7 @@ def _used_items(chain, items, current):
                          GetInputSetItem=lambda s: next((i for i in items if top in i.InputSets), None))
     variables = {'scenario': SourceObject(Network=SourceObject(
         InputSets=list(sets.values()), DataManager=SourceObject(DataGroups=[group])))}
-    exec(veneer.bundle.USED_ITEMS_SCRIPT % repr(current), variables)
+    exec(veneer.bundle_scripts.USED_ITEMS_SCRIPT % repr(current), variables)
     return variables['result']
 
 
@@ -1623,7 +1624,7 @@ def _start_changes(sets, current, plugins=(), snapshot=False, operations=False, 
         CurrentConfiguration=SourceObject(SnapshotRunningConfiguration=None if snapshot is None else SourceObject(
             UseSnapshotEnabled=snapshot)))
     variables = {'scenario': scenario}
-    exec(veneer.bundle.START_CHANGES_SCRIPT % repr(current), variables)
+    exec(veneer.bundle_scripts.START_CHANGES_SCRIPT % repr(current), variables)
     return variables['result']
 
 
@@ -1778,7 +1779,7 @@ KINDS = {
 
 
 def test_the_script_the_messages_and_the_readme_cover_the_same_kinds_of_setting():
-    script = ast.parse(veneer.bundle.UNSTATED_SCRIPT % repr('Dry'))
+    script = ast.parse(veneer.bundle_scripts.UNSTATED_SCRIPT % repr('Dry'))
     reported = [call.args[0].elts[0] for call in ast.walk(script)
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'append'
                 and ast.dump(call.func.value) == ast.dump(ast.parse('result', mode='eval').body)]
@@ -1857,7 +1858,7 @@ def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=()):
         FunctionManager=SourceObject(Functions=[SourceObject(Usages=[usage(*u) for u in uses])]))
     variables = {'scenario': SourceObject(
         Network=network, CurrentConfiguration=SourceObject(TimeStep=Step(seconds=86400)))}
-    exec(veneer.bundle.UNSTATED_SCRIPT % repr('Dry'), variables)
+    exec(veneer.bundle_scripts.UNSTATED_SCRIPT % repr('Dry'), variables)
     return variables['result']
 
 

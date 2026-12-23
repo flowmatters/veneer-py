@@ -8,7 +8,7 @@
 
 Saved properties that aren't listed are exported as they are, are part of a setting below, or are only identifiers, display, log and result file settings, constituents or orders.
 
-"Refused" means the export stops and names the element. `UNSTATED_SCRIPT` and `START_CHANGES_SCRIPT` in `veneer/bundle.py` find most of these.
+"Refused" means the export stops and names the element. `UNSTATED_SCRIPT` and `START_CHANGES_SCRIPT` in `veneer/bundle_scripts.py` find most of these.
 
 ## Links
 
