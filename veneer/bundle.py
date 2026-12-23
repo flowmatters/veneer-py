@@ -21,8 +21,10 @@ import logging
 import ntpath
 import os
 import re
+import shutil
 import sys
 import tempfile
+import time
 import zipfile
 from collections import Counter
 from datetime import datetime, timezone
@@ -1370,6 +1372,28 @@ def _checked_contents(folder, model_name, status):
     return contents, manifest
 
 
+def _delete(paths):
+    '''
+    Delete files and folders the export made, or warn of those it can't. Another program, such as a
+    virus scanner, can hold a file open. That mustn't hide how the export ended, so it raises nothing.
+    '''
+    for wait in (0, 0.2, 0.5):
+        time.sleep(wait)
+        for path in paths:
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)      # carries on past a file it can't delete
+            else:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        paths = [p for p in paths if os.path.lexists(p)]
+        if not paths:
+            return
+    logger.warning('Could not delete %s. Another program may have a file open. What is left can hold data from the '
+                   'project, so delete it yourself', ' or '.join(paths))
+
+
 def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_memory=False):
     '''
     Export the project open in Source, through the Veneer client v, to a zip file.
@@ -1393,7 +1417,9 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
     if not isinstance(status, dict) or not status.get('SourceVersion'):
         raise BundleError('Veneer didn\'t report the version of Source')
 
-    with tempfile.TemporaryDirectory(prefix='veneer-bundle-') as temporary:
+    temporary = tempfile.mkdtemp(prefix='veneer-bundle-')
+    made = [temporary]
+    try:
         folder = os.path.join(temporary, 'bundle')
         extractor = BundleExtractor(v, folder, allow_changes_in_memory=allow_changes_in_memory)
         extractor.extract_source_config()
@@ -1407,15 +1433,15 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
 
         try:
             with zipfile.ZipFile(str(part), 'w', zipfile.ZIP_DEFLATED) as z:
+                made.append(str(part))
                 z.writestr(MANIFEST, manifest)
                 for name in sorted(contents):
                     z.write(str(contents[name]), name)
             os.replace(str(part), str(out))
         except OSError as e:
             raise BundleError('Could not write %s: %s' % (out, e)) from e
-        finally:
-            if part.exists():
-                part.unlink()
+    finally:
+        _delete(made)
     return out
 
 
