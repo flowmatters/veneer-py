@@ -10,7 +10,9 @@ from pathlib import Path
 
 import psutil
 import pytest
+import requests
 
+import fake_veneer_cmd
 from veneer import source_process
 from veneer.source_install import Stopped
 from veneer.source_process import SourceStartError, UnknownScenario, scenario_argument, start_source
@@ -152,6 +154,7 @@ def test_a_reason_over_several_lines(start):
 
 @windows_only
 @pytest.mark.parametrize('fake, reason', [
+    ('late-cause', 'COULD NOT START VENEER Failed to bind to the address'),
     ('no-server', 'COULD NOT START VENEER Failed to bind to the address'),
     ('no-port', 'Veneer does not have permission to accept local-only connections on port 1 '
                 'COULD NOT START VENEER ON PORT 1')])
@@ -174,6 +177,111 @@ def test_reasons_from_other_output(lines, reason):
 def test_a_reason_is_not_mixed_with_the_other_stream():
     lines = [('out', 'Unhandled exception: one'), ('err', 'noise'), ('out', 'two'), ('out', '   at X'), ('out', 'three')]
     assert source_process._reason(lines) == 'one two'
+
+
+@windows_only
+def test_a_veneer_too_old_to_report_its_process(start):
+    p = start('no-pid')
+    wait(p)
+    assert p.stage == 'ready'
+
+
+@windows_only
+@pytest.mark.parametrize('fake', ['no-pid-unannounced', 'not-ready'])
+def test_not_ready_yet(start, fake):
+    p = start(fake)
+    thread = threading.Thread(target=lambda: pytest.raises(Stopped, p.wait), daemon=True)
+    thread.start()
+    thread.join(3)
+    assert thread.is_alive() and p.stage == 'opening'
+    p.stop()
+    thread.join(LIMIT)
+    assert not thread.is_alive()
+
+
+@windows_only
+@pytest.mark.parametrize('answer', [[1], 'x', 5])
+def test_another_program_on_the_port(monkeypatch, start, answer):
+    port = fake_veneer_cmd.serve(0, None, answer=answer)
+    monkeypatch.setattr(source_process, '_free_port', lambda: port)
+    p = start('slow')
+    with requests.Session() as session:
+        assert p._ask(session) is None
+
+
+@windows_only
+def test_no_window_and_no_shared_input(monkeypatch, start):
+    seen = {}
+    real = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(source_process.subprocess, 'Popen', popen)
+    start()
+    assert seen['creationflags'] == subprocess.CREATE_NO_WINDOW and seen['stdin'] == subprocess.PIPE
+
+
+@windows_only
+def test_it_fails_before_it_is_tied_to_this_program(monkeypatch, start):
+    tie = source_process._tie_to_this_program
+
+    def late(process):
+        process.wait(LIMIT)
+        return tie(process)
+    monkeypatch.setattr(source_process, '_tie_to_this_program', late)
+    with pytest.raises(SourceStartError, match='You must install .NET'):
+        wait(start('no-dotnet'))
+
+
+@windows_only
+def test_stop_while_it_is_failing(start):
+    p = start('no-server')
+    while not any('COULD NOT' in line for line in p.output):
+        time.sleep(0.02)
+    timer = threading.Timer(0.3, p.stop)
+    timer.start()
+    with pytest.raises(Stopped):
+        wait(p)
+    timer.join()
+    assert p.stage == 'stopped'
+
+
+@windows_only
+def test_every_stop_waits_for_the_clean_up(monkeypatch, start):
+    p = start('slow', version='6.10.0.1')
+    done = []
+
+    def slow_remove(path):
+        time.sleep(0.5)
+        done.append(path)
+    monkeypatch.setattr(source_process, '_remove', slow_remove)
+    first = threading.Thread(target=p.stop)
+    first.start()
+    while p.stage != 'stopped':
+        time.sleep(0.01)
+    p.stop()
+    assert done
+    first.join()
+
+
+@windows_only
+def test_nothing_is_left_when_it_cannot_be_watched(monkeypatch, start):
+    pids = []
+
+    def fail(popen, *args):
+        pids.append(popen.pid)
+        raise RuntimeError('no more threads')
+    monkeypatch.setattr(source_process, 'SourceProcess', fail)
+    with pytest.raises(RuntimeError):
+        start('slow')
+    assert not psutil.pid_exists(pids[0])
+
+
+@windows_only
+def test_a_version_that_is_not_one(start):
+    with pytest.raises(ValueError):
+        start(version='unknown')
 
 
 @windows_only
@@ -382,7 +490,7 @@ def test_scenario_argument(name, names, position, expected):
 
 @pytest.mark.parametrize('name, names, position', [
     ('Dry', ['Dry', 'Dry'], None), ('Wet', ['Dry'], None), ('Dry', [], None), ('Dry', ['Dry', 'Wet'], 1),
-    ('Dry', ['Dry'], 5), ('Dry', ['Wet', 'Dry'], -1)])
+    (None, ['Dry', 'Wet'], 1), ('Dry', ['Dry'], 5), ('Dry', ['Wet', 'Dry'], -1)])
 def test_scenario_argument_refuses_a_guess(name, names, position):
     with pytest.raises(UnknownScenario):
         scenario_argument(name, names, position)

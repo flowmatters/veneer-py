@@ -139,7 +139,7 @@ from veneer.source_install import find_installs, make_merged_copy, read_project
 from veneer.source_process import scenario_argument, start_source
 
 project = read_project('ExampleProject.rsproj')     # the version it was saved in, its scenarios and plugins
-source = find_installs()[0]
+source = find_installs()[0]                         # or the one that suits project.version
 copy = make_merged_copy(source.path, veneer_folder, folder_for_copies)
 try:
     process = start_source(copy.exe, project.path, version=source.version,

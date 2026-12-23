@@ -22,11 +22,13 @@ def say(text, to=None):
     (to or sys.stdout).flush()
 
 
-def serve(port, scenario, ready=True):
+def serve(port, scenario, ready=True, pid=True, answer=None):
     """Serve on this port, or a free one if it is 0. Returns the port."""
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            status = {'PID': os.getpid(), 'Scenario': scenario}
+            status = {'PID': os.getpid(), 'Scenario': scenario} if answer is None else answer
+            if not pid:
+                del status['PID']
             if self.path == '/ready' and not ready:
                 self.reply(503, {})
             else:
@@ -92,6 +94,11 @@ def main():
 
     scenario = 'Other' if FAKE == 'other-scenario' else args.m or 'Scenario 1'
     say('Project Loaded\nExample\n' + scenario)
+    if FAKE == 'late-cause':
+        say('[10.51.30] COULD NOT START VENEER')
+        time.sleep(0.5)
+        say('[10.51.30] Failed to bind to the address\n[10.51.30] ' + STACK)
+        time.sleep(600)
     if FAKE == 'no-server':
         say('[10:51:30 AM] COULD NOT START VENEER\n[10:51:30 AM] Failed to bind to the address\n[10:51:30 AM] ' + STACK)
         time.sleep(600)
@@ -102,8 +109,9 @@ def main():
     if FAKE == 'port-taken':
         say('[10:51:30 AM] Started Source RESTful Service on http port:%d' % args.p)
         args.p = 0
-    port = serve(args.p, scenario)
-    say('[10:51:30 AM] Started Source RESTful Service on http port:%d' % port)
+    port = serve(args.p, scenario, ready=FAKE != 'not-ready', pid=not FAKE.startswith('no-pid'))
+    if FAKE != 'no-pid-unannounced':
+        say('[10:51:30 AM] Started Source RESTful Service on http port:%d' % port)
     time.sleep(600)
 
 

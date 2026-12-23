@@ -30,7 +30,7 @@ from .source_install import Stopped, _remove, version_key
 
 _POLL_SECS = 0.2
 _OPENING = 'Opening project file'
-_TIME = re.compile(r'^\[[^\]]*\d:\d\d[^\]]*\] ?')      # Veneer starts the lines of its log with the time
+_TIME = re.compile(r'^\[[^\]]*\d[:.]\d\d[^\]]*\] ?')      # Veneer starts the lines of its log with the time
 _STACK_LINE = re.compile(r'\s*at \S')
 _UNHANDLED = re.compile(r'Unhandled exception[:.] ')
 _WHOLE_NUMBER = re.compile(r'\s*[+-]?\d+\s*$')
@@ -52,7 +52,8 @@ class UnknownScenario(ValueError):
 
 def scenario_argument(name: Optional[str], names: Sequence[str], position: Optional[int] = None) -> Optional[str]:
     '''
-    What to give VeneerCmd to open the scenario with this name, for start_source.
+    What to give VeneerCmd to open the scenario with this name, for start_source. None, for the
+    first scenario, if there is no name or position.
 
     names: the project's scenarios, in order (ProjectInfo.scenarios).
     position: which of them, counting from 0. Needed only if several have the name.
@@ -60,7 +61,7 @@ def scenario_argument(name: Optional[str], names: Sequence[str], position: Optio
     VeneerCmd takes a whole number as a position, counting from 1, and anything that starts with a
     dash as an option, so scenarios with such names are given by position.
     '''
-    if name is None:
+    if name is None and position is None:
         return None
     positions = [i for i, n in enumerate(names) if n == name]
     if position is not None:
@@ -82,6 +83,8 @@ def start_source(exe, project, *, scenario=None, plugins=(), version=None) -> 'S
     plugins: files to load, besides those registered in Source.
     version: Source's, such as '6.10.0.14373'. Used only to find the temporary files Source leaves.
     '''
+    if version is not None:
+        version_key(version)        # fails now, not when stopping
     plugins = [os.path.abspath(str(p)) for p in plugins]
     for plugin in plugins:
         if ',' in plugin:
@@ -97,14 +100,17 @@ def start_source(exe, project, *, scenario=None, plugins=(), version=None) -> 'S
 
     popen = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              creationflags=subprocess.CREATE_NO_WINDOW)
+    job = None
     try:
         job = _tie_to_this_program(popen)
+        return SourceProcess(popen, job, port, version)
     except BaseException:
         manage.kill_all_now([popen])
+        if job is not None:
+            _close_job(job)
         for stream in (popen.stdin, popen.stdout, popen.stderr):
             stream.close()
         raise
-    return SourceProcess(popen, job, port, version)
 
 
 class SourceProcess:
@@ -121,7 +127,8 @@ class SourceProcess:
         self._version = version
         self._lines = []                # (stream, text) in the order they arrived
         self._stopping = threading.Event()
-        self._ending = threading.Lock()
+        self._ending = threading.Lock()     # held while stopping, so that every stop waits for it to finish
+        self._changing = threading.Lock()   # held to change stage and _ended
         self._ended = False
         self._readers = [threading.Thread(target=manage._enqueue_output, args=(stream, _Lines(self, name)), daemon=True)
                          for name, stream in (('out', popen.stdout), ('err', popen.stderr))]
@@ -170,7 +177,7 @@ class SourceProcess:
                     raise self._failure()
                 scenario = self._ask(session)
                 if scenario is not None:
-                    with self._ending:
+                    with self._changing:
                         if self._ended:
                             break
                         self.scenario = scenario
@@ -193,8 +200,12 @@ class SourceProcess:
                 manage.kill_all_now([self._popen])
             finally:
                 _close_job(self._job)       # this also kills anything left
-                self._ended = True
-                self.stage = stage
+                with self._changing:
+                    self._ended = True
+                    self.stage = stage
+                self._clean_up()
+
+    def _clean_up(self):
         for reader in self._readers:
             reader.join(2)
         try:
@@ -210,14 +221,20 @@ class SourceProcess:
         # The line that shows the failure can arrive before its cause
         deadline = time.monotonic() + 1
         while self._popen.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self._end('failed')
+            self._stopping.wait(0.05)
+            if self._stopping.is_set():
+                break
+        self._end('stopped' if self._stopping.is_set() else 'failed')
+        if self.stage == 'stopped':
+            return Stopped('Stopped while opening the project')
         return SourceStartError(_reason(list(self._lines)), any(_OPENING in text for text in self.output), self.output)
 
     def _add_line(self, stream, line):
         text = manage._decode_line(line).rstrip()
-        if self.stage == 'starting' and _OPENING in text:
-            self.stage = 'opening'
+        if _OPENING in text:
+            with self._changing:
+                if self.stage == 'starting':
+                    self.stage = 'opening'
         self._lines.append((stream, text))
 
     def _ask(self, session):
@@ -235,9 +252,11 @@ class SourceProcess:
         timeout = 2 if announced else 0.5
         try:
             root = session.get(url + '/', timeout=timeout)
-            status = root.json() if root.ok else {}
+            status = root.json() if root.ok else None
+            if not isinstance(status, dict):        # some other program
+                return None
             pid = status.get('PID')
-            if not root.ok or (pid is None and announced is None) or pid not in (None, self.pid):
+            if (pid is None and announced is None) or pid not in (None, self.pid):
                 return None
             ready = session.get(url + '/ready', timeout=timeout)
             if not manage.interpret_readiness(ready.status_code, None, root.status_code, status):
@@ -348,6 +367,11 @@ def _tie_to_this_program(popen):
     if not (api.SetInformationJobObject(job, extended_limit_information, ctypes.byref(limits), ctypes.sizeof(limits))
             and api.AssignProcessToJobObject(job, int(popen._handle))):
         error = ctypes.WinError(ctypes.get_last_error())
+        try:
+            popen.wait(1)       # Windows refuses a process that has already ended. Its output says why it did
+            return job
+        except subprocess.TimeoutExpired:
+            pass
         api.CloseHandle(job)
         raise error
     return job
