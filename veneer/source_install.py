@@ -335,8 +335,6 @@ def make_merged_copy(source_dir, veneer_dir, root, min_free=10**9, cancelled=lam
             target = path / item.name
             if not item.exists():           # a link to something that has gone
                 continue
-            if _is_link(target):            # never write through a link into Source
-                raise OSError('Source has more than one folder named %s' % item.name)
             if not item.is_dir():
                 if item.suffix.lower() != '.pdb' and not item.name.lower().startswith(_VENEER.lower()):
                     copy_file(item, target)
@@ -424,7 +422,11 @@ def _release(lock, path):
 def _copy_tree(source, target, copy_file):
     '''Copy the files in a folder, at any depth, into another that may exist, replacing files there.'''
     target.mkdir(exist_ok=True)
+    if os.lstat(str(target)).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError('%s is a link, so copying to it would change what it leads to' % target)
     for item in sorted(source.iterdir()):
+        if not item.exists():           # a link to something that has gone
+            continue
         if item.is_dir():
             _copy_tree(item, target / item.name, copy_file)
         else:

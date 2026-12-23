@@ -192,13 +192,39 @@ def test_a_link_that_cannot_be_examined_is_left_alone(src, ven, root, monkeypatc
         return real(path, *args, **kwargs)
     for failing in (0, 1):
         monkeypatch.setattr(os, 'lstat', lstat)
-        source_install._remove(c.path)
+        assert source_install._remove(c.path) == (not os.path.lexists(str(c.path)))
         monkeypatch.setattr(os, 'lstat', real)
         assert snapshot(src) == before
         if not os.path.lexists(link):
             break
     c.close()
     assert snapshot(src) == before and not c.path.exists()
+
+
+def test_a_link_that_can_be_neither_used_nor_removed(src, ven, root, monkeypatch):
+    before = snapshot(src)
+    failed = set()
+
+    def once(name):
+        real = getattr(os, name)
+
+        def failing(path, *args, **kwargs):
+            if str(path).startswith(str(root)) and name not in failed and is_link(path):
+                failed.add(name)
+                raise OSError('drive error')
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(os, name, failing)
+
+    def samefile(a, b):
+        raise OSError('drive error')
+    once('listdir')
+    once('rmdir')
+    monkeypatch.setattr(os.path, 'samefile', samefile)      # copyfile's own check
+    with pytest.raises(OSError, match='link'):
+        make_merged_copy(src, ven, root)
+    monkeypatch.undo()
+    assert failed == {'listdir', 'rmdir'}
+    assert snapshot(src) == before and not list(root.iterdir())
 
 
 def test_nothing_is_copied_through_a_link(src, ven, root, monkeypatch):
@@ -264,6 +290,15 @@ def test_a_dead_link_in_source_is_left_out(src, ven, root):
     gone.rename(src.parent / 'elsewhere')
     c = make_merged_copy(src, ven, root)
     assert c.exe.exists() and not os.path.lexists(str(c.path / 'Old'))
+
+
+def test_a_dead_link_in_a_folder_that_is_copied_is_left_out(src, ven, root):
+    import _winapi
+    gone = write(src.parent / 'gone', {'a': 'a'})
+    _winapi.CreateJunction(str(gone), str(src / 'runtimes' / 'Old'))
+    gone.rename(src.parent / 'elsewhere')
+    c = make_merged_copy(src, ven, root)
+    assert sorted(p.name for p in (c.path / 'runtimes').iterdir()) == ['r.dll', 'v.dll']
 
 
 @pytest.mark.parametrize('inside', ['src', 'ven'])
