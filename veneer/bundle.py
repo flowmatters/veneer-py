@@ -595,7 +595,27 @@ for position, node in enumerate(scenario.Network.Nodes):
 
 
 class BundleError(RuntimeError):
-    '''The project can't be exported completely.'''
+    '''
+    The project can't be exported completely. str() gives the whole message, in one piece. To show
+    the problems one by one, use:
+
+    problems: a list of the problems, each as it reads in the message. Empty if the error has only
+    one message. Don't split the message to get them: names in it can contain a semicolon.
+
+    summary: what the message says besides the problems: the sentence before them and any advice
+    that follows them. The whole message if there is no list.
+    '''
+    def __init__(self, *args, problems=(), advice=''):
+        '''With problems, the one other argument is the sentence before them. advice follows them.'''
+        self.problems = list(problems)
+        if self.problems:
+            sentence, = args
+            advice = advice and '. ' + advice
+            self.summary = sentence + advice
+            args = ('%s: %s%s' % (sentence, '; '.join(self.problems), advice),)
+        super().__init__(*args)
+        if not self.problems:
+            self.summary = str(self)
 
 
 def _query(name, fn, *args, **kwargs):
@@ -750,7 +770,7 @@ class BundleExtractor(SourceExtractor):
                   'new name')
         if problems:
             raise BundleError('Source would change the model when a run starts, so the exported values might not be '
-                              'the ones a run uses: %s' % '; '.join(problems))
+                              'the ones a run uses', problems=problems)
         self._check_plugins(plugins)
 
     def _check_unstated(self):
@@ -762,10 +782,10 @@ class BundleExtractor(SourceExtractor):
         for kind, name in model.simplify_response(response) or []:
             found.setdefault(kind, []).append(name)
         if found:
-            raise BundleError('The project has settings that the export can\'t include, and that change the flow in a run '
-                              'or prevent one: %s. If the model can do without them, change them in Source and save the project under a '
-                              'new name' % '; '.join('%s: %s' % (UNSTATED[kind], ', '.join(names))
-                                                     for kind, names in found.items()))
+            raise BundleError(
+                'The project has settings that the export can\'t include, and that change the flow in a run or prevent one',
+                problems=['%s: %s' % (UNSTATED[kind], ', '.join(names)) for kind, names in found.items()],
+                advice='If the model can do without them, change them in Source and save the project under a new name')
 
     def _check_plugins(self, names):
         '''Refuse a project with plugin models, given by name, that act during a run in unknown ways.'''
@@ -945,8 +965,8 @@ class BundleExtractor(SourceExtractor):
             problems.append('%s of %s: %s' % (prop, element, problem))
 
         if problems:
-            raise BundleError('The project can\'t be exported completely (%d problem(s)): %s' % (
-                len(problems), '; '.join(problems)))
+            raise BundleError('The project can\'t be exported completely (%d problem(s))' % len(problems),
+                              problems=problems)
 
     def _extract_structure(self):
         catchments = self.v.model.catchment
@@ -1423,7 +1443,8 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
     someone is working on. Nothing is saved to the project file either way.
 
     Raises BundleError, leaving any existing file at out_path as it was, if the project can't be
-    exported completely or the export would include file paths or a user name.
+    exported completely or the export would include file paths or a user name. Its summary and
+    problems give the reasons one by one.
     '''
     out = Path(out_path)
     part = Path(str(out) + '.part')
