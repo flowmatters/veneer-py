@@ -1,6 +1,7 @@
 """A temporary copy of Source merged with Veneer: what goes in it, and that deleting it
 never touches the Source it links to."""
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -299,6 +300,23 @@ def test_a_dead_link_in_a_folder_that_is_copied_is_left_out(src, ven, root):
     gone.rename(src.parent / 'elsewhere')
     c = make_merged_copy(src, ven, root)
     assert sorted(p.name for p in (c.path / 'runtimes').iterdir()) == ['r.dll', 'v.dll']
+
+
+@pytest.mark.parametrize('last', ['a.dll', 'r.dll'])
+def test_source_goes_away_while_copying(src, ven, root, monkeypatch, last):
+    """Such as a network drive that is lost. It must not look like a complete copy."""
+    write(src, {'runtimes/z.dll': 'source'})
+    copyfile = shutil.copyfile
+
+    def copy_then_lose(source, target, **kwargs):
+        copyfile(source, target, **kwargs)
+        if os.path.basename(str(source)) == last and src.exists():
+            src.rename(src.parent / 'elsewhere')
+    monkeypatch.setattr(source_install, '_link', lambda source, link: False)
+    monkeypatch.setattr(source_install.shutil, 'copyfile', copy_then_lose)
+    with pytest.raises(OSError):
+        make_merged_copy(src, ven, root)
+    assert not [p for p in root.iterdir()]
 
 
 @pytest.mark.parametrize('inside', ['src', 'ven'])

@@ -182,6 +182,8 @@ class SourceProcess:
                     with self._changing:
                         if self._stopping.is_set():
                             break
+                        if self._ended:         # another thread's wait saw it fail. The next turn reports it
+                            continue
                         self.scenario = scenario
                         self.stage = 'ready'
                     tell('opening', 'ready')

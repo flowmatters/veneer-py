@@ -311,6 +311,40 @@ def test_nothing_is_left_when_it_cannot_be_watched(monkeypatch, start):
 
 
 @windows_only
+def test_nothing_is_left_when_killing_fails_too(monkeypatch, start):
+    started = []
+
+    def fail(popen, *args):
+        started.append(popen)
+        raise RuntimeError('no more threads')
+
+    def cannot_kill(processes):
+        raise RuntimeError('cannot kill')
+    monkeypatch.setattr(source_process, 'SourceProcess', fail)
+    monkeypatch.setattr(source_process.manage, 'kill_all_now', cannot_kill)
+    with pytest.raises(RuntimeError):
+        start('slow')
+    started[0].wait(LIMIT)              # closing the job ended it
+    assert started[0].stdin.closed and started[0].stdout.closed and started[0].stderr.closed
+
+
+@windows_only
+def test_not_ready_if_another_wait_saw_it_fail(monkeypatch, start):
+    p = start()
+    ask = p._ask
+
+    def fail_after_asking(session):
+        scenario = ask(session)
+        if scenario is not None:
+            p._end('failed')
+        return scenario
+    monkeypatch.setattr(p, '_ask', fail_after_asking)
+    with pytest.raises(SourceStartError):
+        wait(p)
+    assert p.stage == 'failed'
+
+
+@windows_only
 def test_a_version_that_is_not_one(start):
     with pytest.raises(ValueError):
         start(version='unknown')
