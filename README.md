@@ -78,7 +78,7 @@ python -m veneer.bundle --project ExampleProject.rsproj --veneer-exe FlowMatters
 * `--with-results` also runs the model and includes the daily flow of each link, for checking the imported model. It needs a daily model set to run as a single analysis.
 * `--port 9876`, in place of `--project` and `--veneer-exe`, exports the scenario open in Source, with Veneer running and scripts allowed. It changes nothing in the open project. `--with-results` isn't available, because it would change what the project records and clear its runs.
 * `--model-name` names the model. The default is the project file's name.
-* `--out` can name an existing zip file, which is replaced once the export succeeds. The export stops, before starting Source, if it names the project itself, or any other file that isn't a zip or is a Source project.
+* `--out` can name an existing zip file, which is replaced once the export succeeds. The export stops, before starting Source, if it names the project itself, any other `.rsproj` file, or a file that isn't a zip.
 
 The command says which scenario it exported.
 
@@ -86,7 +86,7 @@ With `--project`, the command opens the project, changes it in memory only and c
 
 If the export can't be complete, it stops with the reason. The reasons are listed below. What it leaves out or can't tell, but doesn't stop for, is a warning.
 
-**Warnings.** The command shows them, and they are in the zip, as `warnings` in `run_config.json`. That is always a list, empty if there are none, of `{"code": "...", "message": "...", "items": ["...", ...]}`. The items are the names the message is about. A name that holds a file path is cut to the file's name, or left out. Each code is there at most once:
+**Warnings.** The command shows them, and they are in the zip, as `warnings` in `run_config.json`. That is always a list, empty if there are none, of `{"code": "...", "message": "...", "items": ["...", ...]}`. The items are the names the message is about. A name that holds a file path is cut to the file's name, or left out. If several names become the same one, it is there once, with how many: `rain.csv (2 of this name)`. Each code is there at most once:
 
 | Code | Items | Meaning |
 |---|---|---|

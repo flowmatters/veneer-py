@@ -133,8 +133,16 @@ class BundleError(RuntimeError):
             self.summary = str(self)
 
 
-# The folders of a path on Windows, as written or with each \ doubled
-_FOLDERS = re.compile(r'(?:(?<![^\W_])[A-Za-z]:[\\/]+|(?<![\\:\w])\\\\+)(?:[^\\/:*?"<>|\r\n]+[\\/]+)*')
+# A path on Windows in quotes, as Source and .NET give most of them
+_QUOTED_PATH = re.compile(r"""(?<!\w)(['"])((?:[A-Za-z]:[\\/]|\\\\)[^"\r\n]*?)\1(?!\w)""")
+# The folders of any other, with each \ perhaps doubled. Text after the path can have a / in it, as in
+# m3/day, so a / after the name of a file is part of the path only if the path then ends in another file
+_FOLDERS = re.compile(
+    r"""(?: (?<![^\W_])[A-Za-z]:(?: \\[\\/]* | /+(?=[^\\/:*?"<>|\r\n]*[\\/.]) ) | (?<![\\:\w])\\\\+ )
+        (?: [^\\/:*?"<>|\r\n]*[^\\/:*?"<>|\r\n\s]\\+
+          | (?! [^\\/:*?"<>|\r\n]*\.[A-Za-z]\w*(?: [.,;)'"]+\s
+                | \s(?! [^\\/:*?"<>|\r\n]*/ (?:[^\\/:*?"<>|\r\n]*[\\/])* [^\\/:*?"<>|\r\n\s]+\.[A-Za-z])))
+            [^\\/:*?"<>|\r\n]+/+ )*""", re.VERBOSE)
 _STACK_TRACE = re.compile(r'\s+at \S|\s*(?:File ".*", line \d|Traceback \(|(?:Server|Python) stack trace:)')
 
 
@@ -155,7 +163,8 @@ def _reason(error):
     else:
         text = str(error)
     lines = [line for line in text.splitlines() if not _STACK_TRACE.match(line)]
-    return _FOLDERS.sub('', '\n'.join(lines))
+    text = _QUOTED_PATH.sub(lambda m: m.group(1) + ntpath.basename(m.group(2).rstrip('\\/')) + m.group(1), '\n'.join(lines))
+    return _FOLDERS.sub('', text)
 
 
 def _query(name, fn, *args, **kwargs):
@@ -247,8 +256,10 @@ class BundleExtractor(SourceExtractor):
                 if not _has_private_text(text, self.private):
                     return text
             return '(a name with a file path in it)'
-        self.warnings.append({
-            'code': code, 'message': WARNINGS[code], 'items': _without_repeats(public(name) for name in items)})
+        # Different names can become the same one
+        names = Counter(public(name) for name in _without_repeats(items))
+        self.warnings.append({'code': code, 'message': WARNINGS[code], 'items': [
+            name if count == 1 else '%s (%d of this name)' % (name, count) for name, count in names.items()]})
 
     def write_json(self, fn, data):
         # Closed here, so that a failure to write it isn't lost
@@ -1011,7 +1022,11 @@ def _check_out(out, project):
     '''Refuse to write over the project, or over any file that isn't a zip. project: its path, if known.'''
     if project and _is_same_file(out, project):
         raise BundleError('%s is the project being exported. Give the zip file another name' % out.name)
-    if os.path.lexists(str(out)) and not _is_ordinary_zip(out):
+    if not os.path.lexists(str(out)):
+        return
+    if '.rsproj' in (out.suffix.lower(), Path(os.path.realpath(str(out))).suffix.lower()):
+        raise BundleError('%s is a Source project, so it won\'t be replaced. Give the zip file another name' % out.name)
+    if not _is_ordinary_zip(out):
         raise BundleError('%s exists and isn\'t a zip file (or is a Source project, or can\'t be read), so it won\'t be '
                           'replaced. Give the zip file another name' % out.name)
 
@@ -1072,6 +1087,11 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
     run_config.json: a list of {'code', 'message', 'items'}, where the items are names. WARNINGS has
     the codes.
     '''
+    return _write_bundle(v, out_path, model_name, with_results, allow_changes_in_memory)[0]
+
+
+def _write_bundle(v, out_path, model_name, with_results, allow_changes_in_memory):
+    '''As write_bundle. Returns the path and the name of the scenario.'''
     out = Path(out_path)
     # Its own name, as another export may be writing to the same place. No longer than with .part added
     part = out.with_name('%s.%s.part' % (out.name[:-9], uuid.uuid4().hex[:8]))
@@ -1109,7 +1129,7 @@ def write_bundle(v, out_path, model_name, with_results=False, allow_changes_in_m
             raise BundleError('Could not write %s: %s' % (out.name, e.strerror or _reason(e))) from e
     finally:
         _delete(made)
-    return out
+    return out, extractor.run_config['scenario']
 
 
 def _arg_parser():
@@ -1128,6 +1148,7 @@ def _arg_parser():
 
 
 def _export(v, args):
+    '''Returns the zip file's path and the name of the scenario.'''
     try:
         status = v.status()
     except requests.exceptions.ConnectionError as e:
@@ -1137,8 +1158,7 @@ def _export(v, args):
     if not name:
         raise BundleError('The project has no file name to name the model by. Use --model-name')
     # A project opened by this command is closed without saving. One on a port is the user's
-    return write_bundle(v, args.out, name, with_results=args.with_results,
-                        allow_changes_in_memory=args.project is not None)
+    return _write_bundle(v, args.out, name, args.with_results, allow_changes_in_memory=args.project is not None)
 
 
 def _several_scenarios(names, advice):
@@ -1183,7 +1203,7 @@ def _check_scenario(v, wanted):
 
 
 def _run(args):
-    '''Export as the arguments say. Returns the zip file's path.'''
+    '''Export as the arguments say. Returns the zip file's path and the name of the scenario.'''
     folder = Path(args.out).absolute().parent
     if not folder.is_dir():
         raise BundleError('The folder %s doesn\'t exist' % (folder.name or folder))
@@ -1195,6 +1215,7 @@ def _run(args):
         if not os.path.isfile(path):
             raise BundleError('There is no file %s' % os.path.basename(path))
     scenario = _scenario_to_open(args)
+    _say('Starting Source to open the project. This can take a few minutes')
     # The version is for finding the copy of the project that Source leaves, to delete it
     process = start_source(args.veneer_exe, args.project, scenario=scenario,
                            version=_file_version(Path(args.veneer_exe).absolute().with_name('RiverSystem.dll')))
@@ -1205,6 +1226,7 @@ def _run(args):
             logger.debug('Output of Source and Veneer:\n%s', '\n'.join(e.output))
             raise BundleError('Source couldn\'t open the project: %s' % (
                 _reason(e) or 'it stopped without giving a reason')) from e
+        _say('The project is open. Exporting it')
         v = process.client()
         _check_scenario(v, args.scenario)
         return _export(v, args)
@@ -1217,9 +1239,21 @@ def _run(args):
             logger.warning('Could not stop Source, so it may still be running (process %d): %s', process.pid, _reason(e))
 
 
-def _exported_scenario(out):
-    with zipfile.ZipFile(str(out)) as z:
-        return json.loads(z.read('run_config.json').decode('utf-8'))['scenario']
+def _say(text):
+    '''Print a line. The console may not be able to show a name in it, or may have gone: neither is a failure.'''
+    try:
+        try:
+            print(text, flush=True)
+        except UnicodeEncodeError:
+            encoding = sys.stdout.encoding or 'ascii'
+            print(text.encode(encoding, 'backslashreplace').decode(encoding), flush=True)
+    except (OSError, ValueError):
+        logger.debug('Could not print a message', exc_info=True)
+        try:
+            # Otherwise Python tries again as it ends, and that gives a failure
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
 
 
 def main(argv=None):
@@ -1239,8 +1273,7 @@ def main(argv=None):
     logging.basicConfig(format='%(levelname)s: %(message)s', level=logging.WARNING)
     logger.setLevel(logging.INFO)
     try:
-        out = _run(args)
-        print('Wrote %s, from the scenario %s' % (out, _exported_scenario(out)))
+        _say('Wrote %s, from the scenario %s' % _run(args))
         return 0
     except Exception as e:
         logger.debug('The export failed', exc_info=True)

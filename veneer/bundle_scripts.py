@@ -48,7 +48,8 @@ def plugin_of(target):
 #
 # The scenario's own plugin models that aren't part of Source are reported to the user, as what they
 # do isn't known. So they don't make the kind other: it is plugin for something of theirs, and unsure
-# for a model that would be replaced, but that one of them might use.
+# for a model that would be replaced, but that one of them might use. A model that Source itself has
+# added, in a version not checked, is one of them, but no other object of Source's is taken for its.
 OWNERS_SCRIPT = PLUGIN_MODELS_SCRIPT + '''
 import RiverSystem.AbstractFlowRouting as AbstractFlowRouting
 import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
@@ -144,6 +145,10 @@ for position, link in enumerate(network.Links):
     if link.FlowRouting is not None:
         owners[link.FlowRouting] = ['routing', position, link.DisplayName]
 
+def folder_of(target):
+    # Source's own assemblies are together in one folder, and plugins in others
+    return target.GetType().Assembly.Location.rsplit('\\\\', 1)[0]
+
 def find_owner(usage):
     target = None if usage.ReflectedItem is None else usage.ReflectedItem.TargetObject
     if target is None:
@@ -155,7 +160,8 @@ def find_owner(usage):
         return ['plugin', -1, name]
     if not isinstance(target, (RainfallRunoffModel, AbstractFlowRouting)):
         # With an unknown element or model, it could belong to that instead
-        if not unknown and plugin_of(target) in [plugin_of(m) for m in plugin_models]:
+        if (not unknown and plugin_of(target) in [plugin_of(m) for m in plugin_models]
+                and folder_of(target) != folder_of(scenario)):
             return ['plugin', -1, name]
         return ['other', -1, name]
     if unknown:

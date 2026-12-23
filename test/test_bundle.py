@@ -14,6 +14,7 @@ import logging
 import os
 import pickle
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -53,7 +54,7 @@ def _safe(name):
 
 
 # Methods that scripts call only to look something up
-LOOKUPS = {'append', 'endswith', 'insert', 'join', 'replace', 'splitlines', 'startswith', 'strip',
+LOOKUPS = {'append', 'endswith', 'insert', 'join', 'replace', 'rsplit', 'splitlines', 'startswith', 'strip',
            'Exists', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetName', 'GetRSScenarios',
            'GetTimeSpan', 'GetType', 'GetUsedTimeSeries', 'GetValue', 'SmallerTimeStep'}
 
@@ -1258,7 +1259,9 @@ class SourceObject:
     def GetType(self):
         return SourceObject(FullName=self.type_name, BaseType=self.base_type,
                             GetInterfaces=lambda: [SourceObject(Name=n) for n in self.interfaces],
-                            Assembly=SourceObject(GetName=lambda: SourceObject(Name=self.plugin)))
+                            Assembly=SourceObject(
+                                GetName=lambda: SourceObject(Name=self.plugin), Location='C:\\Source\\%s%s.dll' % (
+                                    '' if self.plugin in ('RiverSystem', 'TIME', 'Source') else 'Plugins\\', self.plugin)))
 
 
 class Runoff(SourceObject):
@@ -1325,7 +1328,7 @@ class SourceScenario:
         network = SourceObject(
             Nodes=self.nodes, Links=[self.link], Catchments=[self.catchment],
             FunctionManager=SourceObject(Variables=[]), ConstituentsManagement=SourceObject(Elements=self.elements))
-        variables = {'scenario': SourceObject(Network=network, AllPluginDataModels=self.plugins)}
+        variables = {'scenario': SourceObject('RiverSystem.RiverSystemScenario', Network=network, AllPluginDataModels=self.plugins)}
         exec(veneer.bundle_scripts.OWNERS_SCRIPT, variables)
         return variables['find_owner'](SourceObject(Name=name, ReflectedItem=SourceObject(TargetObject=target)))
 
@@ -1401,6 +1404,13 @@ def test_a_model_that_only_a_plugin_of_the_scenario_could_hold_is_not_a_problem(
     scenario.link.PluginDataModels.append(SourceObject('Plugin.LinkData'))
     kind, _, name = scenario.owner(model(), monkeypatch, 'A - Forest:Rain')
     assert kind == 'other' and 'Plugin.LinkData' in name
+
+
+def test_other_objects_of_source_itself_do_not_belong_to_a_model_it_has_added(scenario, monkeypatch):
+    new = SourceObject('RiverSystem.NewThing')           # as in a version of Source with other names
+    scenario.plugins.append(new)
+    assert scenario.owner(new, monkeypatch, 'New')[0] == 'plugin'
+    assert scenario.owner(SourceObject('RiverSystem.Unusual'), monkeypatch)[0] == 'other'
 
 
 def test_what_belongs_to_a_plugin_of_the_scenario_is_told_apart(scenario, monkeypatch):
@@ -2191,6 +2201,14 @@ def test_anything_else_that_exists_is_not_replaced(stub, tmp_path, make):
     assert stub.series_requests == [] and [p.name for p in tmp_path.iterdir()] == ['m.zip']
 
 
+@pytest.mark.parametrize('name', ['Old.rsproj', 'OLD.RSPROJ'])
+def test_no_existing_project_is_replaced_whatever_it_holds(stub, tmp_path, name):
+    _old_zip(tmp_path/name); before = (tmp_path/name).read_bytes()
+    with pytest.raises(BundleError, match='is a Source project'):
+        write_bundle(stub, tmp_path/name, 'Mini')
+    assert (tmp_path/name).read_bytes() == before
+
+
 def _other_paths(folder, monkeypatch):
     '''Other ways to write the path of Mini.rsproj in this folder.'''
     monkeypatch.chdir(folder)
@@ -2287,6 +2305,14 @@ def test_warnings_hold_no_private_text(stub, tmp_path, name, item):
     assert warning['code'] == 'leftovers' and warning['items'] == [item]
 
 
+def test_names_that_become_one_are_counted(stub, tmp_path):
+    names = ['C:\\Users\\STUB_USER\\a\\Flow', 'C:\\Users\\STUB_USER\\b\\Flow', 'Flow', 'Rain']
+    names += ['C_Users_STUB_USER_%s_csv' % n for n in 'xy']
+    stub.other_uses = [_leftover('old model', 'pet', n) for n in names + names]
+    warning, = _warnings_in(write_bundle(stub, tmp_path/'m.zip', 'Mini'))
+    assert warning['items'] == ['Flow (3 of this name)', 'Rain', '(a name with a file path in it) (2 of this name)']
+
+
 # --- What messages leave out
 
 
@@ -2306,6 +2332,14 @@ FAULT = {'Message': 'Exception has been thrown', 'StackTrace': '   at Some.Metho
     (Exception('It failed\n   at Some.Method()\n   at Other.Method()'), 'It failed'),
     (OSError(2, 'No such file', 'C:\\Users\\some one\\rain.csv'), "[Errno 2] No such file: 'rain.csv'"),
     (Exception('Can\'t open \\\\server\\share\\data\\rain.csv'), "Can't open rain.csv"),
+    (Exception('Could not find file C:\\models\\rain.csv. Units are m3/day not ML/day'),
+     'Could not find file rain.csv. Units are m3/day not ML/day'),
+    (Exception('Could not read C:/some one/rain.csv as m3/day or ML/day'), 'Could not read rain.csv as m3/day or ML/day'),
+    (Exception("No part of 'C:/Dr. Some One/data'. Units are m3/day"), "No part of 'data'. Units are m3/day"),
+    (Exception("No part of 'C:\\Users\\O'Someone\\data' or 'D:\\x\\y'"), "No part of 'data' or 'y'"),
+    (Exception('Not C:\\some.one files\\Dr. X\\a.csv to \\\\server\\share\\b.csv'), 'Not a.csv to b.csv'),
+    (Exception('Not D:/some.one files/rain.csv or D:\\build/some one/a.csv'), 'Not rain.csv or a.csv'),
+    (Exception('Ratio A:/B is wrong'), 'Ratio A:/B is wrong'),
     (Exception('No reply from http://localhost:9876/network'), 'No reply from http://localhost:9876/network')])
 def test_messages_have_no_stack_trace_or_folder(stub, tmp_path, monkeypatch, caplog, error, says):
     def fail(url):
@@ -2685,6 +2719,57 @@ def test_command_opens_the_project_and_stops_what_it_started(started, tmp_path, 
     with zipfile.ZipFile(tmp_path/'m.zip') as z:
         assert json.loads(z.read('manifest.json'))['model_name'] == 'Mini'
         assert 'results/units.json' in z.namelist()
+
+
+def test_command_says_what_it_is_waiting_for(started, tmp_path, capsys, monkeypatch):
+    said = []
+    monkeypatch.setattr(StartedSource, 'wait', lambda self: said.append(capsys.readouterr().out))
+    assert main(_project_args(tmp_path)) == 0
+    assert 'Starting Source' in said[0] and 'The project is open' not in said[0]
+    assert 'The project is open' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('by_project', [True, False])
+@pytest.mark.parametrize('encoding', ['cp1252', 'ascii'])
+def test_a_name_the_console_cannot_show_does_not_fail_a_finished_export(
+        stub, started, tmp_path, monkeypatch, capsys, by_project, encoding):
+    stub.scenario = 'Sc\u0394nario'
+    output = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    monkeypatch.setattr(sys, 'stdout', output)
+    args = _project_args(tmp_path) if by_project else ['--port', '9950', '--out', str(tmp_path/'m.zip')]
+    assert main(args) == 0
+    assert b'Wrote' in output.buffer.getvalue() and b'Sc\\u0394nario' in output.buffer.getvalue()
+    assert (tmp_path/'m.zip').exists() and 'failed' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('failure', [OSError(22, 'Invalid argument'), ValueError('I/O operation on closed file')])
+def test_output_that_cannot_be_written_does_not_fail_a_finished_export(started, tmp_path, monkeypatch, capsys, failure):
+    class Closed(io.StringIO):
+        def write(self, text):
+            raise failure
+    monkeypatch.setattr(sys, 'stdout', Closed())
+    assert main(_project_args(tmp_path)) == 0
+    assert (tmp_path/'m.zip').exists() and 'failed' not in capsys.readouterr().err
+
+
+def test_a_program_that_stops_reading_the_output_does_not_fail_a_finished_export():
+    code = ("import sys, veneer.bundle as b; sys.stdin.read(); b._run = lambda args: ('m.zip', 'Scenario 1'); "
+            "sys.exit(b.main(['--port', '1', '--out', 'm.zip']))")
+    process = subprocess.Popen([sys.executable, '-c', code], cwd=str(Path(__file__).parents[1]), stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.stdout.close()
+    process.stdin.close()               # only now does it go on to print
+    assert process.stderr.read() == b'' and process.wait() == 0
+
+
+def test_the_finished_zip_is_not_opened_again(started, tmp_path, monkeypatch):
+    replace = os.replace
+
+    def then_held(part, out):
+        replace(part, out)
+        monkeypatch.setattr(zipfile, 'ZipFile', lambda *args, **kwargs: pytest.fail('opened'))
+    monkeypatch.setattr(os, 'replace', then_held)
+    assert main(_project_args(tmp_path)) == 0
 
 
 def test_command_stops_what_it_started_after_a_failure(stub, started, tmp_path, capsys):
