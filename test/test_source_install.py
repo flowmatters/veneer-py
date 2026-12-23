@@ -3,8 +3,10 @@
 The projects are zips invented here, and the installs are folders of empty files, with
 source_install._file_version replaced to give their versions.
 """
+import errno
 import os
 import sys
+import types
 import zipfile
 
 import pytest
@@ -45,8 +47,12 @@ def make_project(tmp_path, version='6.10.0.14373', scenarios=('Scenario 1',), pl
 def versions(monkeypatch):
     """The version of each RiverSystem.dll made by make_install, by path."""
     known = {}
-    monkeypatch.setattr(source_install, '_file_version', lambda path: known.get(os.path.normcase(str(path))))
+    monkeypatch.setattr(source_install, '_file_version', lambda path: known.get(real(path)))
     return known
+
+
+def real(path):
+    return os.path.normcase(os.path.realpath(str(path)))
 
 
 @pytest.fixture
@@ -56,8 +62,22 @@ def make_install(versions):
         (folder / 'RiverSystem.dll').write_bytes(b'')
         if main_program:
             (folder / 'RiverSystem.Forms.exe').write_bytes(b'')
-        versions[os.path.normcase(str(folder / 'RiverSystem.dll'))] = version
+        versions[real(folder / 'RiverSystem.dll')] = version
         return folder
+    return make
+
+
+@pytest.fixture
+def unreachable(monkeypatch):
+    """Makes a folder fail as one on a network drive that has gone away does."""
+    def make(folder):
+        stat = os.stat
+
+        def failing(path, *args, **kwargs):
+            if str(path).startswith(str(folder)):
+                raise OSError(errno.EINVAL, 'The specified network name is no longer available', str(path), 64)
+            return stat(path, *args, **kwargs)
+        monkeypatch.setattr(os, 'stat', failing)
     return make
 
 
@@ -97,6 +117,10 @@ def test_nothing_from_the_save_history_but_the_version_is_kept(tmp_path):
 
 def test_scenarios_keep_their_order_and_repeats(tmp_path):
     assert read_project(make_project(tmp_path, scenarios=['Dry', '2010', 'Dry'])).scenarios == ['Dry', '2010', 'Dry']
+
+
+def test_a_scenario_without_a_name_keeps_its_place(tmp_path):
+    assert read_project(make_project(tmp_path, scenarios=['', 'Dry', 'Dry'])).scenarios == ['', 'Dry', 'Dry']
 
 
 def test_a_name_keeps_its_spaces(tmp_path):
@@ -139,6 +163,33 @@ def test_unreadable_details_are_not_fatal(tmp_path):
     assert (info.version, info.scenarios, info.plugins) == (None, [], [])
 
 
+@pytest.mark.parametrize('encoding', ['unknown-1', 'shift_jis'])
+def test_details_in_an_encoding_that_cannot_be_read(tmp_path, encoding):
+    p = make_project(tmp_path, saves=['6.2.0.1'])
+    with zipfile.ZipFile(str(p), 'w') as z:
+        z.writestr('ProjectMetadata.xml', '<?xml version="1.0" encoding="%s"?><ProjectMetadata/>' % encoding)
+        z.writestr('E2Project.fdb', b'')
+    assert read_project(p).scenarios == []
+
+
+@pytest.mark.parametrize('offset, value', [(6, b'\xff\xff'), (46, b'\xff')])
+def test_a_damaged_list_of_files_is_refused(tmp_path, offset, value):
+    # The version needed to read the first file, and its name, marked as UTF-8
+    p = make_project(tmp_path, names=('é.xml', '_CreatorMetadata.txt', 'E2Project.fdb'))
+    content = p.read_bytes()
+    at = content.index(b'PK\x01\x02') + offset
+    p.write_bytes(content[:at] + value + content[at + len(value):])
+    with pytest.raises(NotAProject, match='damaged'):
+        read_project(p)
+
+
+def test_a_project_that_cannot_be_reached(tmp_path, unreachable):
+    p = make_project(tmp_path)
+    unreachable(tmp_path)
+    with pytest.raises(NotAProject, match='can\'t be read'):
+        read_project(p)
+
+
 def test_a_damaged_member_is_not_fatal(tmp_path):
     p = make_project(tmp_path, saves=['6.2.0.1'])
     content = p.read_bytes()
@@ -177,6 +228,7 @@ def test_awkward_paths(tmp_path):
 def test_file_version_of_a_real_file(tmp_path):
     version = source_install._file_version(os.path.join(os.environ['SystemRoot'], 'System32', 'kernel32.dll'))
     assert [part.isdigit() for part in version.split('.')] == [True] * 4
+    assert version.startswith('%d.' % sys.getwindowsversion().major)
     text = tmp_path / 'a.dll'
     text.write_text('text')
     assert source_install._file_version(text) is None
@@ -238,6 +290,40 @@ def test_installs_are_found_once_in_order(tmp_path, make_install):
     assert [i.path for i in found] == [second, first, other]
 
 
+def test_an_unreachable_folder_does_not_hide_the_others(tmp_path, make_install, unreachable):
+    gone = make_install(tmp_path / 'gone', '6.10.0.1')
+    here = make_install(tmp_path / 'here', '6.10.0.1')
+    unreachable(gone)
+    found = find_installs([gone, here], program_files=tmp_path / 'none', installed_programs=[])
+    assert [i.path for i in found] == [here]
+
+
+@windows_only
+def test_windows_list_of_programs(monkeypatch):
+    programs = {
+        ('HKLM', 64): {'a': {'DisplayName': 'eWater Source 6.10', 'InstallLocation': '"C:\\a"'}, 'b': {'DisplayName': 'Source'}},
+        ('HKLM', 32): {'c': {'DisplayName': 'EWATER tools', 'InstallLocation': 'C:\\c'}},
+        ('HKCU', 0): {'d': {'DisplayName': 'Other', 'InstallLocation': 'C:\\d'},
+                      'e': {'DisplayName': 'Source 5', 'InstallLocation': 'C:\\e'}}}
+
+    class Key(dict):
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+
+    def open_key(root, name, reserved=0, access=0):
+        return Key(root[name] if isinstance(root, dict) else programs[root, access])
+
+    def value(key, name):
+        if name not in key:
+            raise FileNotFoundError(name)
+        return key[name], 1
+    monkeypatch.setitem(sys.modules, 'winreg', types.SimpleNamespace(
+        HKEY_LOCAL_MACHINE='HKLM', HKEY_CURRENT_USER='HKCU', KEY_WOW64_64KEY=64, KEY_WOW64_32KEY=32, KEY_READ=0,
+        OpenKey=open_key, QueryInfoKey=lambda key: (len(key), 0, 0), EnumKey=lambda key, i: list(key)[i],
+        QueryValueEx=value))
+    assert source_install._installed_programs() == ['C:\\a', 'C:\\c', 'C:\\e']
+
+
 def test_versions_before_5_are_left_out(tmp_path, make_install):
     old = make_install(tmp_path / 'eWater' / 'Source 4.3.1', '4.3.1.0')
     assert read_install(old).version == '4.3.1.0'
@@ -269,4 +355,9 @@ def test_no_list_of_plugins(tmp_path):
 
 def test_a_broken_list_of_plugins(tmp_path):
     plugins_file(tmp_path, '<X><Path>C:')
+    assert registered_plugins('6.10.0.14373', tmp_path) == []
+
+
+def test_a_list_of_plugins_in_an_unknown_encoding(tmp_path):
+    plugins_file(tmp_path, '<?xml version="1.0" encoding="unknown-1"?><X/>')
     assert registered_plugins('6.10.0.14373', tmp_path) == []

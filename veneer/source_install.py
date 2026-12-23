@@ -27,6 +27,7 @@ OLDEST_VERSION = (5, 0)     # find_installs and scan_folder leave out anything o
 _VERSION = re.compile(r'\s*(\d+(?:\s*[.,]\s*\d+)*)')
 _SAVED_WITH = re.compile(r'Application Version:([^;\r\n]*)')
 _VENEER = 'FlowMatters.Source.Veneer'
+_BAD_XML = (ElementTree.ParseError, LookupError, ValueError)    # the last two for encodings
 
 
 class NotAProject(ValueError):
@@ -45,7 +46,7 @@ class Stopped(RuntimeError):
 class ProjectInfo:
     path: Path
     version: Optional[str]      # of the Source that last saved it, such as '6.10.0.14373'. None if it can't be read
-    scenarios: List[str]        # in the order of the file. Empty if they can't be read
+    scenarios: List[str]        # in the order of the file, '' for one with no name. Empty if they can't be read
     plugins: List[str]          # names of the plugins it lists, apart from Veneer
 
 
@@ -96,9 +97,9 @@ def read_project(path) -> ProjectInfo:
     that can't be read are left empty.
     '''
     path = Path(path)
-    if not path.is_file():
-        raise NotAProject('There is no file %s' % path)
     try:
+        if not path.is_file():
+            raise NotAProject('There is no file %s' % path)
         with open(str(path), 'rb') as f:
             f.read(1)       # zipfile takes a file that is locked for one that isn't a zip
         with zipfile.ZipFile(str(path)) as z:
@@ -107,7 +108,7 @@ def read_project(path) -> ProjectInfo:
                 raise NotAProject('%s isn\'t a Source project' % path)
             metadata = _read_metadata(_read_member(z, members.get('projectmetadata.xml')))
             history = _read_member(z, members.get('_creatormetadata.txt'))
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, NotImplementedError, UnicodeDecodeError) as e:
         raise NotAProject('%s isn\'t a Source project, or is damaged' % path) from e
     except OSError as e:
         raise NotAProject('%s can\'t be read. Another program may be using it' % path) from e
@@ -119,7 +120,7 @@ def read_project(path) -> ProjectInfo:
         path=path,
         version=versions[-1],
         scenarios=_names(metadata, 'Scenarios/ScenarioMetadata'),
-        plugins=[n for n in _names(metadata, 'Plugins/PluginMetadata') if not n.startswith(_VENEER)])
+        plugins=[n for n in _names(metadata, 'Plugins/PluginMetadata') if n and not n.startswith(_VENEER)])
 
 
 def _read_member(z, name):
@@ -134,12 +135,12 @@ def _read_member(z, name):
 def _read_metadata(content):
     try:
         return ElementTree.fromstring(content)
-    except ElementTree.ParseError:
+    except _BAD_XML:
         return ElementTree.Element('ProjectMetadata')
 
 
 def _names(metadata, path):
-    return [name for name in (item.findtext('Name') for item in metadata.findall(path)) if name]
+    return [item.findtext('Name') or '' for item in metadata.findall(path)]
 
 
 def _file_version(path) -> Optional[str]:
@@ -176,7 +177,10 @@ def read_install(folder) -> Optional[SourceInstall]:
     '''
     folder = Path(folder)
     library = folder / 'RiverSystem.dll'
-    if not (library.is_file() and (folder / 'RiverSystem.Forms.exe').is_file()):
+    try:
+        if not (library.is_file() and (folder / 'RiverSystem.Forms.exe').is_file()):
+            return None
+    except OSError:         # such as a network drive that has gone away
         return None
     version = _file_version(library)
     return SourceInstall(folder, version) if version else None
@@ -273,7 +277,7 @@ def registered_plugins(version: str, appdata=None) -> List[Path]:
         '%d.%d' % version_key(version)) / 'Plugins.xml'
     try:
         root = ElementTree.fromstring(path.read_bytes())
-    except (OSError, ElementTree.ParseError):
+    except (OSError,) + _BAD_XML:
         return []
     # Which elements hold the paths varies, or may
     texts = [text.strip() for element in root.iter() for text in [element.text or ''] + list(element.attrib.values())]
