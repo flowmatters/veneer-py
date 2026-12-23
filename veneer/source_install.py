@@ -27,6 +27,7 @@ OLDEST_VERSION = (5, 0)     # find_installs and scan_folder leave out anything o
 _VERSION = re.compile(r'\s*(\d+(?:\s*[.,]\s*\d+)*)')
 _SAVED_WITH = re.compile(r'Application Version:([^;\r\n]*)')
 _VENEER = 'FlowMatters.Source.Veneer'
+_COPY_NAME = re.compile('[0-9a-f]{32}$')       # of a merged copy
 _BAD_XML = (ElementTree.ParseError, LookupError, ValueError)    # the last two for encodings
 
 
@@ -58,7 +59,10 @@ class SourceInstall:
 
 @dataclass
 class MergedCopy:
-    '''A temporary copy of Source merged with Veneer. While it is open, no other program clears it up.'''
+    '''
+    A temporary copy of Source merged with Veneer. Keep this object until you close it: while it
+    exists, no other program clears the copy up.
+    '''
     path: Path
     exe: Path                   # Veneer's command line program
     _lock: Any = field(default=None, repr=False)
@@ -299,13 +303,21 @@ def make_merged_copy(source_dir, veneer_dir, root, min_free=10**9, cancelled=lam
     Merge an install of Source with a Veneer, in a new folder in root. Windows only.
 
     Source's files win where both have one, except that Veneer's own files in Source's folder are
-    left out. Source's subfolders are linked to, not copied, where possible. Neither folder is changed.
+    left out. Source's subfolders are linked to, not copied, where possible. Neither folder is
+    changed, but a program that writes to a linked folder in the copy writes to Source's.
 
     min_free: the free space needed, in bytes. Raises NotEnoughSpace if there is less.
     cancelled: asked before copying each file. If it returns True, this removes what it has made
     and raises Stopped.
     '''
     source, veneer, root = [Path(os.path.abspath(str(p))) for p in (source_dir, veneer_dir, root)]
+    exe_name = _VENEER + 'Cmd.exe'
+    if not (veneer / exe_name).is_file():
+        raise FileNotFoundError('There is no %s in %s' % (exe_name, veneer))
+    real_root = Path(os.path.realpath(str(root)))
+    for folder in (source, veneer):
+        if Path(os.path.realpath(str(folder))) in [real_root] + list(real_root.parents):
+            raise ValueError('The copies can\'t be made in %s, which is inside %s' % (root, folder))
     root.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(str(root)).free < min_free:
         raise NotEnoughSpace('There is less than %.1f GB free on the drive of %s' % (min_free / 1e9, root))
@@ -315,14 +327,16 @@ def make_merged_copy(source_dir, veneer_dir, root, min_free=10**9, cancelled=lam
             raise Stopped('Stopped while copying Source')
         shutil.copyfile(str(a), str(b))     # the contents only: not, for example, the mark of a downloaded file
 
-    path = root / uuid.uuid4().hex
-    lock = open(str(_lock_path(path)), 'w')
-    copy = MergedCopy(path, path / (_VENEER + 'Cmd.exe'), lock)
+    path, lock = _new_copy(root)
+    copy = MergedCopy(path, path / exe_name, lock)
     try:
-        _take(lock)
         _copy_tree(veneer, path, copy_file)
         for item in sorted(source.iterdir()):
             target = path / item.name
+            if not item.exists():           # a link to something that has gone
+                continue
+            if _is_link(target):            # never write through a link into Source
+                raise OSError('Source has more than one folder named %s' % item.name)
             if not item.is_dir():
                 if item.suffix.lower() != '.pdb' and not item.name.lower().startswith(_VENEER.lower()):
                     copy_file(item, target)
@@ -346,6 +360,8 @@ def remove_leftover_copies(root) -> int:
     removed = 0
     for lock_path in sorted(root.glob('*.lock')):
         path = lock_path.with_suffix('')
+        if not _COPY_NAME.match(path.name):
+            continue
         try:
             lock = open(str(lock_path), 'r+')
         except OSError:
@@ -362,10 +378,27 @@ def remove_leftover_copies(root) -> int:
 
     # Without a lock, a copy may be one whose lock was deleted. Leave recent ones alone
     for path in sorted(root.glob('*')):
-        if (re.match('[0-9a-f]{32}$', path.name) and path.is_dir() and not _lock_path(path).exists()
-                and time.time() - path.stat().st_mtime > 86400):
-            removed += _remove(path)
+        try:
+            if (_COPY_NAME.match(path.name) and path.is_dir() and not _lock_path(path).exists()
+                    and time.time() - path.stat().st_mtime > 86400):
+                removed += _remove(path)
+        except OSError:             # another program has just removed it
+            continue
     return removed
+
+
+def _new_copy(root):
+    '''The path for a new merged copy, and its lock file, open and locked.'''
+    for attempt in range(5):
+        path = root / uuid.uuid4().hex
+        lock = open(str(_lock_path(path)), 'w')
+        try:
+            _take(lock)
+            return path, lock
+        except OSError as e:        # another program clearing up can take it first
+            error = e
+            _release(lock, path)
+    raise error
 
 
 def _lock_path(path):
@@ -420,20 +453,28 @@ def _remove(path) -> bool:
     returns whether everything was deleted.
     '''
     path = str(path)
-    if not os.path.lexists(path):
-        return True
+    # Everything is decided from one look at the path itself. If that fails, it could be a link
     try:
-        if _is_link(path):
-            # A junction, or a symbolic link to a folder, is removed as a folder
-            is_folder = os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY
-            (os.rmdir if is_folder else os.unlink)(path)
-            return True
-        if not os.path.isdir(path):
-            os.unlink(path)
-            return True
-        if all([_remove(os.path.join(path, name)) for name in os.listdir(path)]):
-            os.rmdir(path)
-            return True
+        details = os.lstat(path)
+    except FileNotFoundError:
+        return True
     except OSError:
-        pass
-    return False
+        return False
+    is_folder = details.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY
+    is_link = details.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    try:
+        if is_folder:
+            if is_link or all([_remove(os.path.join(path, name)) for name in os.listdir(path)]):
+                os.rmdir(path)      # for a link, this removes only the link
+                return True
+            return False
+        try:
+            os.unlink(path)
+        except PermissionError:
+            if is_link:
+                return False
+            os.chmod(path, stat.S_IWRITE)       # it may be read-only
+            os.unlink(path)
+        return True
+    except OSError:
+        return False

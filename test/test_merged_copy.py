@@ -35,7 +35,7 @@ def snapshot(folder):
             for p in sorted(folder.rglob('*'))}
 
 
-SOURCE = {'a.dll': 'source', 'both.dll': 'source', 'a.pdb': 'source', 'Plugins/p.dll': 'source',
+SOURCE = {'a.dll': 'source', 'both.dll': 'source', 'a.PDB': 'source', 'Plugins/p.dll': 'source',
           'runtimes/r.dll': 'source'}
 VENEER = {'both.dll': 'veneer', 'FlowMatters.Source.VeneerCmd.exe': 'veneer', 'runtimes/v.dll': 'veneer',
           'Only/o.dll': 'veneer'}
@@ -72,7 +72,7 @@ def test_layout(src, ven, root):
     assert c.exe == c.path / 'FlowMatters.Source.VeneerCmd.exe' and c.exe.read_text() == 'veneer'
     assert (c.path / 'a.dll').read_text() == 'source'
     assert (c.path / 'both.dll').read_text() == 'source'
-    assert not (c.path / 'a.pdb').exists()
+    assert not (c.path / 'a.PDB').exists()
     assert (c.path / 'Plugins' / 'p.dll').exists() and is_link(c.path / 'Plugins')
     assert (c.path / 'runtimes' / 'r.dll').exists() and (c.path / 'runtimes' / 'v.dll').exists()
     assert not is_link(c.path / 'runtimes')
@@ -169,6 +169,116 @@ def test_folders_without_a_lock_are_kept_for_a_day(root):
         os.utime(str(folder), (two_days_ago, two_days_ago))
     assert remove_leftover_copies(root) == 1
     assert sorted(root.iterdir()) == sorted([new, other])
+
+
+def test_only_merged_copies_are_removed(root):
+    files = {'Gemfile': 'a', 'Gemfile.lock': '', 'Documents/a.txt': 'a', 'Documents.lock': '', 'other.lock': ''}
+    write(root, files)
+    before = snapshot(root)
+    assert remove_leftover_copies(root) == 0
+    assert snapshot(root) == before
+
+
+def test_a_link_that_cannot_be_examined_is_left_alone(src, ven, root, monkeypatch):
+    before = snapshot(src)
+    c = make_merged_copy(src, ven, root)
+    link, real, calls = str(c.path / 'Plugins'), os.lstat, []
+
+    def lstat(path, *args, **kwargs):
+        if str(path) == link:
+            calls.append(path)
+            if len(calls) % 2 == failing:
+                raise OSError('drive error')
+        return real(path, *args, **kwargs)
+    for failing in (0, 1):
+        monkeypatch.setattr(os, 'lstat', lstat)
+        source_install._remove(c.path)
+        monkeypatch.setattr(os, 'lstat', real)
+        assert snapshot(src) == before
+        if not os.path.lexists(link):
+            break
+    c.close()
+    assert snapshot(src) == before and not c.path.exists()
+
+
+def test_nothing_is_copied_through_a_link(src, ven, root, monkeypatch):
+    # Two folders of Source with names that are the same in the copy
+    extra = write(src.parent / 'x' / 'PLUGINS', {'q.dll': 'source'})
+    before = snapshot(src)
+    real = Path.iterdir
+    monkeypatch.setattr(Path, 'iterdir', lambda self: iter(list(real(self)) + ([extra] if self == src else [])))
+    with pytest.raises(OSError, match='PLUGINS|Plugins'):
+        make_merged_copy(src, ven, root)
+    monkeypatch.undo()
+    assert snapshot(src) == before and not list(root.iterdir())
+
+
+def test_another_program_clearing_up_at_that_moment(src, ven, root, monkeypatch):
+    real, calls = source_install._take, []
+
+    def take(lock):
+        calls.append(lock)
+        if len(calls) == 1:
+            raise PermissionError(13, 'Permission denied')
+        return real(lock)
+    monkeypatch.setattr(source_install, '_take', take)
+    c = make_merged_copy(src, ven, root)
+    assert c.exe.exists()
+    c.close()
+    assert remove_leftover_copies(root) == 0 and not list(root.iterdir())
+
+
+def test_a_folder_that_goes_while_clearing_up(root, monkeypatch):
+    folder = root / uuid.uuid4().hex
+    write(folder, {'a.txt': 'a'})
+    real = Path.is_dir
+
+    def is_dir(self):
+        found = real(self)
+        if self == folder:
+            source_install._remove(folder)
+        return found
+    monkeypatch.setattr(Path, 'is_dir', is_dir)
+    assert remove_leftover_copies(root) == 0
+
+
+def test_read_only_files_made_in_the_copy(src, ven, root):
+    c = make_merged_copy(src, ven, root)
+    write(c.path, {'made.txt': 'a'})
+    os.chmod(str(c.path / 'made.txt'), stat.S_IREAD)
+    c.close()
+    assert not list(root.iterdir())
+
+
+def test_source_moved_while_the_copy_is_open(src, ven, root):
+    c = make_merged_copy(src, ven, root)
+    src.rename(src.parent / 'moved')
+    c.close()
+    assert not list(root.iterdir()) and (src.parent / 'moved' / 'Plugins' / 'p.dll').exists()
+
+
+def test_a_dead_link_in_source_is_left_out(src, ven, root):
+    import _winapi
+    gone = write(src.parent / 'gone', {'a': 'a'})
+    _winapi.CreateJunction(str(gone), str(src / 'Old'))
+    gone.rename(src.parent / 'elsewhere')
+    c = make_merged_copy(src, ven, root)
+    assert c.exe.exists() and not os.path.lexists(str(c.path / 'Old'))
+
+
+@pytest.mark.parametrize('inside', ['src', 'ven'])
+def test_the_copies_cannot_be_inside_what_is_copied(src, ven, tmp_path, inside):
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError):
+        make_merged_copy(src, ven, tmp_path / inside / 'copies')
+    assert snapshot(tmp_path) == before
+
+
+def test_a_veneer_without_its_program(src, ven, root):
+    (ven / 'FlowMatters.Source.VeneerCmd.exe').unlink()
+    with pytest.raises(FileNotFoundError, match='VeneerCmd'):
+        make_merged_copy(src, ven, root)
+    assert not root.exists()
 
 
 def test_a_failure_part_way_leaves_nothing(src, ven, root, monkeypatch):
