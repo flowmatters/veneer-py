@@ -182,12 +182,14 @@ class SourceProcess:
                     with self._changing:
                         if self._stopping.is_set():
                             break
-                        if self._ended:         # another thread's wait saw it fail. The next turn reports it
-                            continue
-                        self.scenario = scenario
-                        self.stage = 'ready'
-                    tell('opening', 'ready')
-                    return
+                        # If it has ended, another thread's wait saw it fail. The next turn reports it
+                        ready = not self._ended
+                        if ready:
+                            self.scenario = scenario
+                            self.stage = 'ready'
+                    if ready:
+                        tell('opening', 'ready')
+                        return
                 self._stopping.wait(_POLL_SECS)
         raise Stopped('Stopped while opening the project')
 

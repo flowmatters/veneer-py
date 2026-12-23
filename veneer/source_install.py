@@ -298,6 +298,25 @@ def _is_link(path) -> bool:
         getattr(details, 'st_reparse_tag', 0) == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', -1))
 
 
+def _is_dead_link(path) -> bool:
+    '''
+    Whether this is a link to something that has gone. Raises OSError if that can't be told, such as
+    when a network drive can't be reached.
+    '''
+    if not _is_link(path):
+        return False
+    try:
+        os.stat(str(path))
+        return False
+    except OSError as e:
+        # File not found, path not found, or a link that leads to itself. The type of the error
+        # isn't enough: a network path that can't be reached is a FileNotFoundError too
+        if getattr(e, 'winerror', None) not in (2, 3, 1921):
+            raise
+    os.lstat(str(path))         # fails if the folder that holds the link has gone too
+    return True
+
+
 def make_merged_copy(source_dir, veneer_dir, root, min_free=10**9, cancelled=lambda: False) -> MergedCopy:
     '''
     Merge an install of Source with a Veneer, in a new folder in root. Windows only.
@@ -305,6 +324,8 @@ def make_merged_copy(source_dir, veneer_dir, root, min_free=10**9, cancelled=lam
     Source's files win where both have one, except that Veneer's own files in Source's folder are
     left out. Source's subfolders are linked to, not copied, where possible. Neither folder is
     changed, but a program that writes to a linked folder in the copy writes to Source's.
+
+    Raises OSError if something can't be copied. Files in linked folders aren't checked.
 
     min_free: the free space needed, in bytes. Raises NotEnoughSpace if there is less.
     cancelled: asked before copying each file. If it returns True, this removes what it has made
@@ -333,7 +354,7 @@ def make_merged_copy(source_dir, veneer_dir, root, min_free=10**9, cancelled=lam
         _copy_tree(veneer, path, copy_file)
         for item in sorted(source.iterdir()):
             target = path / item.name
-            if _is_link(item) and not item.exists():    # a link to something that has gone
+            if _is_dead_link(item):
                 continue
             if not item.is_dir():
                 if item.suffix.lower() != '.pdb' and not item.name.lower().startswith(_VENEER.lower()):
@@ -425,7 +446,7 @@ def _copy_tree(source, target, copy_file):
     if os.lstat(str(target)).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise OSError('%s is a link, so copying to it would change what it leads to' % target)
     for item in sorted(source.iterdir()):
-        if _is_link(item) and not item.exists():    # a link to something that has gone
+        if _is_dead_link(item):
             continue
         if item.is_dir():
             _copy_tree(item, target / item.name, copy_file)

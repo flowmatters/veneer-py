@@ -302,6 +302,26 @@ def test_a_dead_link_in_a_folder_that_is_copied_is_left_out(src, ven, root):
     assert sorted(p.name for p in (c.path / 'runtimes').iterdir()) == ['r.dll', 'v.dll']
 
 
+@pytest.mark.parametrize('folder', ['.', 'runtimes'])
+@pytest.mark.parametrize('code', [53, 67])
+def test_a_link_that_cannot_be_reached_is_not_a_dead_link(src, ven, root, monkeypatch, folder, code):
+    """Windows reports a network folder that can't be reached much like one that doesn't exist."""
+    import _winapi
+    link = src / folder / 'Shared'
+    _winapi.CreateJunction(str(write(src.parent / 'shared', {'s.dll': 's'})), str(link))
+    really_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.path.basename(str(path)) == 'Shared' and kwargs.get('follow_symlinks', True):
+            raise FileNotFoundError(2, 'The network path was not found', str(path), code)
+        return really_stat(path, *args, **kwargs)
+    monkeypatch.setattr(os, 'stat', stat)
+    monkeypatch.setattr(source_install, '_link', lambda source, link: False)
+    with pytest.raises(OSError):
+        make_merged_copy(src, ven, root)
+    assert not list(root.iterdir())
+
+
 @pytest.mark.parametrize('last', ['a.dll', 'r.dll'])
 def test_source_goes_away_while_copying(src, ven, root, monkeypatch, last):
     """Such as a network drive that is lost. It must not look like a complete copy."""
