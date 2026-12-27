@@ -101,22 +101,30 @@ class StubElements(VeneerNetworkElementActions):
         return (tuple(r.names) for r in self.rows)
 
     def _answers(self, table, prop, answer):
-        '''One answer from each element whose model has prop, as Source's scripts give.'''
-        if (table, prop) in self.stub.silent:
-            return []
-        return [answer(r) for r in self.rows
-                if r.model is not None
-                and prop.split('.')[0] in self.stub.model.members_of(r.model)]
+        '''An answer for each element, as (the element, whether it has a value, the value).'''
+        def has(row):
+            return row.model is not None and (table, prop) not in self.stub.silent and (
+                prop in self.stub.answered_by_all or prop.split('.')[0] in self.stub.model.members_of(row.model)
+                ) and (row.names, prop) not in self.stub.unreadable
+        return [(id(r), True, answer(r)) if has(r) else (id(r), False, None) for r in self.rows]
 
-    def get_param_values(self, parameter, by_name=False, skip_nulls=True, **kwargs):
+    def get_param_values(self, parameter, **kwargs):
+        assert parameter == 'link.DisplayName'          # anything else is asked for by element
+        return [name for _, _, name in self._answers('names', parameter, lambda r: r.names[0]) if name is not None]
+
+    def _check(self, query):
+        self.stub.changes.pop((query, self.name_columns[0]), lambda: None)()
+        self.stub.check(query)
+
+    def values_by_element(self, parameter, kind='value', input_set=None, **kwargs):
         if parameter == 'GetType().FullName':
-            return [r.model for r in self.rows if not (skip_nulls and r.model is None)]
-        if parameter == 'link.DisplayName':
-            return self._answers('names', parameter, lambda r: r.names[0])
-        return self._answers(self.stub.tabulating, parameter,
-                             lambda r: r.values.get(parameter, 0.5))
-
-    def get_data_sources(self, parameter, by_name=False, input_set=None, **kwargs):
+            return [(id(r), r.model is not None, r.model) for r in self.rows]
+        if kind == 'value':
+            return self._answers(self.stub.tabulating, parameter, lambda r: r.values.get(parameter, 0.5))
+        if kind == 'function':
+            self._check('get_functions')
+            return self._answers('functions', parameter, lambda r: r.functions.get(parameter, '').split(',')[0])
+        assert kind == 'data source'
         # An unknown input set, or none, silently means the default one
         used = input_set if input_set in self.stub.input_sets else self.stub.input_sets[0]
 
@@ -126,25 +134,20 @@ class StubElements(VeneerNetworkElementActions):
                 return ''
             source, series = fed_by[0]    # Veneer reports only the first
             return '/dataSources/%s/%s/%s' % (self.stub.folders.get(source, source), used, _safe(series))
-        result = self._answers('inputs', parameter, path)
-        return result + [''] * self.stub.extra_values.get(parameter, 0)
-
-    def get_functions(self, parameter, by_name=False, **kwargs):
-        self.stub.check('get_functions')
-        return self._answers('functions', parameter, lambda r: r.functions.get(parameter, '').split(',')[0])
+        return self._answers('inputs', parameter, path)
 
     def tabulate_parameters(self, *args, **kwargs):
-        self.stub.check('tabulate_parameters')
+        self._check('tabulate_parameters')
         self.stub.tabulating = 'parameter values'
         return super().tabulate_parameters(*args, **kwargs)
 
     def tabulate_input_values(self, *args, **kwargs):
-        self.stub.check('tabulate_input_values')
+        self._check('tabulate_input_values')
         self.stub.tabulating = 'input values'
         return super().tabulate_input_values(*args, **kwargs)
 
     def tabulate_inputs(self, *args, **kwargs):
-        self.stub.check('tabulate_inputs')
+        self._check('tabulate_inputs')
         return super().tabulate_inputs(*args, **kwargs)
 
 
@@ -320,7 +323,9 @@ class StubVeneer:
         self.no_data_value = -9999
         self.folders = {}
         self.silent = set()
-        self.extra_values = {}
+        self.answered_by_all = set()      # properties that Source gives a value of for any model
+        self.unreadable = set()           # (names of an element, property) that Source can't read
+        self.changes = {}                 # (query, first name column) -> what the user does in Source just before it
         self.mismatched = set()
         self.other_uses = []
         self.gauges = []                  # [position, name, mode as text]
@@ -687,6 +692,108 @@ def test_series_and_functions_on_constituent_models_are_left_out(stub, tmp_path,
     stub.other_uses = [[what, 'constituent', -1, 'constituents of A / Forest / TSS', 'Load', 'Observed TSS', True]]
     extract(stub, tmp_path)
     assert warnings_of(tmp_path) == {'constituent_attachments': ['Observed TSS']}
+
+
+# --- That values stay with their elements
+
+CHANGED = 'The model was changed in Source during the export. Export it again'
+
+
+@pytest.mark.parametrize('query', ['tabulate_parameters', 'tabulate_input_values', 'tabulate_inputs', 'get_functions'])
+@pytest.mark.parametrize('place', ['unit', 'link'])
+@pytest.mark.parametrize('has_the_same', [True, False])
+def test_a_type_that_changes_during_the_export_stops_it(stub, tmp_path, query, place, has_the_same):
+    rows, old = (stub.runoff, 'M') if place == 'unit' else (stub.links, 'R')
+    rows.append(Row(('C', 'Forest') if place == 'unit' else ('link 2',), old))
+    stub.model.types['N'] = {kind: (names if has_the_same else []) + ['more'] for kind, names in stub.model.types[old].items()}
+
+    def change():
+        rows[-1].model, rows[-1].values = 'N', {name: 77.0 for name in ('pet', 'rainfall', 'x')}
+    stub.changes[query, 'Catchment' if place == 'unit' else 'NetworkElement'] = change
+    with pytest.raises(BundleError, match=CHANGED):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not list(tmp_path.iterdir()) and rows[-1].model == 'N'
+
+
+@pytest.mark.parametrize('place', ['unit', 'link'])
+def test_an_element_that_is_renamed_during_the_export_stops_it(stub, tmp_path, place):
+    rows = stub.runoff if place == 'unit' else stub.links
+    stub.changes['get_functions', 'Catchment' if place == 'unit' else 'NetworkElement'] = lambda: setattr(
+        rows[0], 'names', ('New name',) + rows[0].names[1:])
+    with pytest.raises(BundleError, match=CHANGED):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+@pytest.mark.parametrize('change', [
+    lambda rows: rows.reverse(), lambda rows: rows.pop(), lambda rows: rows.append(Row(('C', 'Forest'), 'M')),
+    lambda rows: rows.__setitem__(1, Row(('B', 'Forest'), 'M'))])            # deleted, and another made of that name
+def test_elements_that_change_during_the_export_stop_it(stub, tmp_path, change):
+    stub.changes['tabulate_inputs', 'Catchment'] = lambda: change(stub.runoff)
+    with pytest.raises(BundleError, match=CHANGED):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+
+
+@pytest.mark.parametrize('table', ['parameters', 'inputs'])
+def test_two_wrong_answers_that_cancel_out_stop_the_export(stub, tmp_path, table):
+    # As many values as models that have the setting, but not theirs
+    prop = 'k' if table == 'parameters' else 'pet'
+    stub.runoff.insert(0, Row(('A', 'Crop'), 'Bare'))
+    stub.answered_by_all, stub.unreadable = {prop}, {(('B', 'Forest'), prop)}
+    with pytest.raises(BundleError, match='%s of M: Source returned 2 values for 2 models, .*A / Crop' % prop):
+        extract(stub, tmp_path)
+
+
+def test_a_value_that_source_cannot_read_is_named(stub, tmp_path):
+    stub.unreadable = {(('B', 'Forest'), 'k')}
+    with pytest.raises(BundleError, match='k of M: Source returned 1 values for 2 models, and none for B / Forest'):
+        extract(stub, tmp_path)
+
+
+@pytest.mark.parametrize('kind, depth', [('value', 1.5), ('data source', 'rain on Depth in Dry %'), ('function', 'f on Depth')])
+def test_every_element_gets_one_answer(monkeypatch, kind, depth):
+    '''The script of values_by_element, run on stand-ins for Source's objects.'''
+    class Unreadable(Runoff):
+        @property
+        def Depth(self):
+            raise Exception('Not now')
+
+    def path_of(model, path):
+        for name in path.split('.'):
+            model = getattr(model, name)
+        return path.split('.')[-1]
+    helpers = SourceObject(
+        FindDataSource=lambda scenario, holder, path, input_set: 'rain on %s in %s' % (path_of(holder, path), input_set),
+        FindFunction=lambda scenario, holder, path: 'f on ' + path_of(holder, path))
+    clr = types.ModuleType('clr')
+    clr.AddReference = clr.ImportExtensions = lambda name: None
+    system = types.ModuleType('System')
+    system.__path__, system.Linq = [], None
+    runtime = types.ModuleType('System.Runtime.CompilerServices')
+    runtime.RuntimeHelpers = SourceObject(GetHashCode=id)
+    parts = ['FlowMatters', 'Source', 'Veneer', 'RemoteScripting']
+    module = types.ModuleType(parts[0])
+    monkeypatch.setitem(sys.modules, parts[0], module)
+    for n in (1, 2, 3):
+        setattr(module, parts[n], types.ModuleType(parts[n]))
+        module = getattr(module, parts[n])
+        monkeypatch.setitem(sys.modules, '.'.join(parts[:n + 1]), module)
+    module.ScriptHelpers = helpers
+    for name, module in [('clr', clr), ('System', system), ('System.Runtime', types.ModuleType('System.Runtime')),
+                         ('System.Runtime.CompilerServices', runtime), ('.'.join(parts + ['ScriptHelpers']), helpers)]:
+        monkeypatch.setitem(sys.modules, name, module)
+
+    units = [[Runoff(Depth=1.5), None], [], [Runoff(), Unreadable(), Runoff(Depth=1.5)]]
+    units = [[SourceObject(rainfallRunoffModel=m) for m in found] for found in units]
+    scenario = SourceObject(Network=SourceObject(Catchments=[SourceObject(FunctionalUnits=found) for found in units]))
+
+    def run(script, run_async=False):
+        variables = {'scenario': scenario}
+        exec(script, variables)
+        return {'Exception': None, 'Response': _response(variables['result'])}
+    model = veneer.server_side.VeneerIronPython(SourceObject(run_server_side_script=run))
+    found = model.catchment.runoff.values_by_element('Depth', kind, input_set='Dry %')
+    assert found == [(str(id(unit)), has, depth if has else None) for unit, has in zip(
+        sum(units, []), (True, False, False, False, True))]
 
 
 # --- Settings of a plugin's models that can't be exported
@@ -1421,7 +1528,7 @@ def test_several_model_types_each_get_their_own_values(stub, tmp_path):
 def test_values_that_cannot_be_paired_with_models_stop_the_export(stub, tmp_path):
     # eg a second model type with a private member of the same name, which Veneer also finds
     stub.runoff.insert(0, Row(('A', 'Crop'), 'Bare'))
-    stub.extra_values = {'pet': 1}
+    stub.answered_by_all = {'pet'}
     with pytest.raises(BundleError, match='pet'):
         extract(stub, tmp_path)
 

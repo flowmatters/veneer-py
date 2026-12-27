@@ -21,7 +21,9 @@ Source's files aren't copied. Don't commit or share the build, which is compiled
 
 ## Use
 
-Work on a copy of a project, and don't save over the original:
+Work on a copy of a project, and don't save over the original. In the script, `project` is the path of the copy, and `veneer_cmd` the path of `FlowMatters.Source.VeneerCmd.exe` in a folder that also holds the files of Source.
+
+Set the plugin's models each time, as here, and export without closing the project. Copies saved with these models didn't open again in Source 6.10, even with the plugin loaded.
 
     from veneer.bundle import write_bundle
     from veneer.source_process import start_source

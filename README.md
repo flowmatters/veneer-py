@@ -158,6 +158,8 @@ A plugin's model on a catchment, on a link or on the scenario as a whole gives a
 
 It also stops if Source or Veneer gives an incomplete answer, such as values for only some of the models. The message names what was asked for.
 
+Don't change the open project during an export with `--port`. The export stops if an element or the type of its model changes while its tables are written, but it can't notice every change, such as a new value of a parameter.
+
 Source can keep the time series and functions of a runoff, routing, constituent generation or constituent filter model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
 
 ## Starting Source from another program

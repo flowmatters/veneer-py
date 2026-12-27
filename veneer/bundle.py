@@ -225,37 +225,47 @@ def _without_repeats(values):
     return list(dict.fromkeys(values))
 
 
-def _checked(source, names, models, members, left_out=()):
+def _model_changed():
+    return BundleError('The model was changed in Source during the export. Export it again')
+
+
+def _checked(source, names, identities, models, members, left_out=(), check_unchanged=lambda: None):
     '''
-    A copy of source whose property queries must return one value for each model that has the
-    property. It doesn't ask for names and models again, so that all tables have the ones given.
+    A copy of source whose property queries must return a value for each model that has the property,
+    and for no other. It doesn't ask for names and models again, so that all tables have the ones given.
 
-    Source skips an element whose value can't be read, and veneer-py pairs the values left
-    with models by position, so any other number of values would go to the wrong elements.
+    Source skips an element whose value can't be read, and veneer-py pairs the values left with models
+    by position. So each value is asked for together with the identity of its element.
 
-    names, models: the name and the model type of each element, in the same order.
+    names, identities, models: of each element, in the same order. The models are the types.
     members: model type -> names of its members.
     left_out: model types that the copy treats as no model, so that nothing is asked about them.
+    check_unchanged: raises an error if someone has changed the model since, which explains a wrong answer.
     '''
     known = set(name for names in members.values() for name in names)
 
-    def checked(getter):
+    def checked(kind):
         def get(parameter, *args, **kwargs):
-            values = getter(parameter, *args, **kwargs)
+            answers = source.values_by_element(parameter, kind, *args, **kwargs)
+            if [identity for identity, _, _ in answers] != identities:
+                raise _model_changed()
             member = parameter.split('.')[0]
             if member in known:
-                having = [m for m in models if m is not None and member in members[m]]
-                if len(values) != len(having):
-                    raise BundleError('%s of %s: Source returned %d values for %d models' % (
-                        parameter, ', '.join(_without_repeats(having)), len(values), len(having)))
-                if left_out:
-                    values = [v for v, m in zip(values, having) if m not in left_out]
-            return values
+                has = [m is not None and member in members[m] for m in models]
+                found = [is_found for _, is_found, _ in answers]
+                if found != has:
+                    check_unchanged()
+                    wrong = [i for i, (a, b) in enumerate(zip(found, has)) if a != b][0]
+                    raise BundleError('%s of %s: Source returned %d values for %d models, and %s for %s' % (
+                        parameter, ', '.join(_without_repeats(m for m, h in zip(models, has) if h)), sum(found), sum(has),
+                        'none' if has[wrong] else 'one', ' / '.join(map(str, names[wrong]))
+                        + ('' if has[wrong] else ', whose model isn\'t known to have it')))
+            return [value for (_, is_found, value), m in zip(answers, models) if is_found and m not in left_out]
         return get
 
     result = copy.copy(source)
-    for name in ('get_param_values', 'get_data_sources', 'get_functions'):
-        setattr(result, name, checked(getattr(source, name)))
+    for name, kind in (('get_param_values', 'value'), ('get_data_sources', 'data source'), ('get_functions', 'function')):
+        setattr(result, name, checked(kind))
     # A link's name is reached through its routing, so it would be taken for a setting of that
     result.enumerate_names = lambda **kwargs: list(names)
     result.get_models = lambda **kwargs: [None if m in left_out else m for m in models]
@@ -846,8 +856,13 @@ class BundleExtractor(SourceExtractor):
             source = getattr(source, p)
         ids = source.name_columns
 
-        names = [tuple(n) for n in _query('enumerate_names', source.enumerate_names, **kwargs)]
-        models = list(_query('get_models', source.get_models, skip_nulls=False, **kwargs))
+        def elements():
+            '''The names, the identities and the model types of the elements.'''
+            answers = _query('get_models', source.values_by_element, 'GetType().FullName', **kwargs)
+            return ([tuple(n) for n in _query('enumerate_names', source.enumerate_names, **kwargs)],
+                    [identity for identity, _, _ in answers], [model for _, _, model in answers])
+
+        names, identities, models = elements()
         if len(names) != len(models):
             raise BundleError('%s: Source returned %d names for %d models' % (path, len(names), len(models)))
         self.write_csv(model_fn, pd.DataFrame(
@@ -872,7 +887,12 @@ class BundleExtractor(SourceExtractor):
             raise BundleError('%s: Source didn\'t say what settings these models have, so the values of others can\'t be '
                               'told from theirs: %s' % (path, ', '.join(unknown)))
         members.update((m, self.plugin_members[m]) for m in left_out)
-        source = _checked(source, names, models, members, left_out)
+        def check_unchanged():
+            '''In an open project, someone can change a model while the tables are written.'''
+            if elements() != (names, identities, models):
+                raise _model_changed()
+
+        checked = _checked(source, names, identities, models, members, left_out, check_unchanged)
 
         def write(prefix, properties, name, tabulate, *args, **options):
             '''Write a table for each model type, with a row per element and a column per property.'''
@@ -893,16 +913,18 @@ class BundleExtractor(SourceExtractor):
                 self.write_csv('%s-%s' % (prefix, m), table[ids + properties[m]])
             return tables
 
-        write(param_prefix, parameters, 'tabulate_parameters', source.tabulate_parameters)
-        write(param_prefix + 'i', inputs, 'tabulate_input_values', source.tabulate_input_values)
+        write(param_prefix, parameters, 'tabulate_parameters', checked.tabulate_parameters)
+        write(param_prefix + 'i', inputs, 'tabulate_input_values', checked.tabulate_input_values)
         if not attachments:
+            check_unchanged()
             return None
 
-        series = write(param_prefix + '-inputs', inputs, 'tabulate_inputs', source.tabulate_inputs,
+        series = write(param_prefix + '-inputs', inputs, 'tabulate_inputs', checked.tabulate_inputs,
                        input_set=self.input_set)
         # tabulate_functions covers inputs only
-        functions = write(param_prefix + '-functions', either, 'get_functions', source._tabulate_properties,
-                          lambda m: either[m], source.get_functions)
+        functions = write(param_prefix + '-functions', either, 'get_functions', checked._tabulate_properties,
+                          lambda m: either[m], checked.get_functions)
+        check_unchanged()
 
         def attached(tables, properties):
             return {(position, p): name for m in types for p in properties[m]
