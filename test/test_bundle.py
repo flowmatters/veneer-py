@@ -94,6 +94,10 @@ class StubElements(VeneerNetworkElementActions):
         raise AssertionError('Queries are answered here, not by script')
 
     def enumerate_names(self, **kwargs):
+        if self.rows is self.stub.links:
+            # As VeneerNetworkElementActions does: a link's name is a value like any other, asked for by
+            # way of its routing. The names of the other elements don't go through their models
+            return [(n,) for n in self.get_param_values('link.DisplayName')]
         return (tuple(r.names) for r in self.rows)
 
     def _answers(self, table, prop, answer):
@@ -107,6 +111,8 @@ class StubElements(VeneerNetworkElementActions):
     def get_param_values(self, parameter, by_name=False, skip_nulls=True, **kwargs):
         if parameter == 'GetType().FullName':
             return [r.model for r in self.rows if not (skip_nulls and r.model is None)]
+        if parameter == 'link.DisplayName':
+            return self._answers('names', parameter, lambda r: r.names[0])
         return self._answers(self.stub.tabulating, parameter,
                              lambda r: r.values.get(parameter, 0.5))
 
@@ -183,6 +189,8 @@ class StubModel:
 
     def members_of(self, model_type):
         names = self.types[model_type]['inputs'] + self.types[model_type]['parameters']
+        if any(row.model == model_type for row in self.stub.links):
+            names = names + ['link']                # every kind of routing has its link
         return {n.split('.')[0]: 'Double' for n in names}
 
     def find_properties(self, model_type):
@@ -242,7 +250,9 @@ class StubModel:
             result = _response([u if len(u) == 8 else u + [u[5]] for u in uses])
         elif 'IConstituentFilterModelFlowModifier' in script:
             self.stub.check('model facts')
-            result = _response(self.stub.model_facts)
+            members = [[t, sorted(self.members_of(t))] for t, own in self.stub.model_facts['types']
+                       if not own and t in self.types]
+            result = _response(dict({'members': members}, **self.stub.model_facts))
         elif 'GetRSScenarios' in script:
             result = _response(self.stub.scenarios)
         elif 'CatchmentsConfiguration' in script:
@@ -689,7 +699,6 @@ def _use_plugin(stub, name=WET, inputs=(), parameters=(), rows=1, **values):
     """Give the last units a plugin's runoff model, which has no series or functions."""
     stub.model.types[name] = {'inputs': list(inputs), 'parameters': list(parameters)}
     stub.model_facts['types'] = stub.model_facts['types'] + [[name, False]]
-    stub.model_facts.setdefault('members', []).append([name, sorted(stub.model.members_of(name))])
     for row in stub.runoff[-rows:]:
         row.model, row.values, row.series, row.functions = name, dict(values), {}, {}
 
@@ -774,7 +783,52 @@ def test_a_type_name_of_150_characters_is_exported(stub, tmp_path):
 def test_values_that_may_be_of_a_type_that_cannot_be_named_stop_the_export(stub, tmp_path):
     _use_plugin(stub, 'Example.Plugins.Wet<Plain>', inputs=['pet'])
     stub.model_facts['members'] = []
+    with pytest.raises(BundleError, match='what settings .*Example.Plugins.Wet<Plain>'):
+        extract(stub, tmp_path)
+    # Nor may Source answer for more or fewer models than have the setting
+    stub.model_facts['members'] = [['Example.Plugins.Wet<Plain>', ['Other']]]
     with pytest.raises(BundleError, match='returned 2 values for 1 models'):
+        extract(stub, tmp_path)
+
+
+NESTED, GENERIC = 'Example.Plugins.Outer+Reach', 'Example.Plugins.GenericReach`1[[Grass, B]]'
+
+
+@pytest.mark.parametrize('left_out', [
+    {0: NESTED}, {1: NESTED}, {3: NESTED}, {0: NESTED, 2: GENERIC}, {1: GENERIC, 2: GENERIC}, {0: NESTED, 3: GENERIC},
+    {0: NESTED, 1: GENERIC, 2: NESTED, 3: NESTED}])
+def test_the_values_of_other_links_stay_with_them(stub, tmp_path, left_out):
+    stub.model.types['Q'] = {'inputs': ['link.RainFall'], 'parameters': ['x', 'link.Length']}
+    stub.series['evap'] = {'evap%d' % i: [1.0, 1.0, 1.0] for i in range(4)}
+    stub.links[:] = [Row(('reach %d' % i,), left_out.get(i, 'RQ'[i % 2]), {'x': i + 0.25, 'link.Length': 100.0 + i})
+                     for i in range(4)]
+    for i, row in enumerate(stub.links):
+        if i in left_out:
+            stub.model.types[row.model] = {'inputs': ['link.RainFall'], 'parameters': ['x', 'link.Length']}
+            stub.model_facts['types'].append([row.model, False])
+        else:
+            row.series, row.functions = {'link.RainFall': [('evap', 'evap%d' % i)]}, {'x': '$f%d' % i}
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'settings_not_exported': list(dict.fromkeys(left_out.values()))}
+    models = read(tmp_path, 'routing_models')
+    assert list(zip(models['NetworkElement'], models['model'])) == [(r.names[0], r.model) for r in stub.links]
+    for m in 'RQ':
+        rows = [i for i, row in enumerate(stub.links) if row.model == m]
+        assert (tmp_path/('fr-%s.csv.gz' % m)).exists() == bool(rows)
+        if rows:
+            found = [read(tmp_path, '%s-%s' % (table, m)) for table in ('fr', 'fr-inputs', 'fr-functions')]
+            assert all(list(t['NetworkElement']) == ['reach %d' % i for i in rows] for t in found)
+            assert list(found[0]['x']) == [i + 0.25 for i in rows]
+            assert list(found[0]['link.Length']) == [100.0 + i for i in rows]
+            assert [p.split('/')[-1] for p in found[1]['link.RainFall']] == ['evap%d' % i for i in rows]
+            assert list(found[2]['x']) == ['$f%d' % i for i in rows]
+
+
+def test_a_link_that_source_gives_no_name_for_stops_the_export(stub, tmp_path):
+    stub.links.append(Row(('link 2',), 'R'))
+    routing = stub.model.link.routing
+    routing.enumerate_names = lambda **kwargs: [('link 1',)]
+    with pytest.raises(BundleError, match='link.routing: Source returned 1 names for 2 models'):
         extract(stub, tmp_path)
 
 

@@ -225,15 +225,16 @@ def _without_repeats(values):
     return list(dict.fromkeys(values))
 
 
-def _checked(source, models, members, left_out=()):
+def _checked(source, names, models, members, left_out=()):
     '''
     A copy of source whose property queries must return one value for each model that has the
-    property.
+    property. It doesn't ask for names and models again, so that all tables have the ones given.
 
     Source skips an element whose value can't be read, and veneer-py pairs the values left
     with models by position, so any other number of values would go to the wrong elements.
 
-    models: the model type of each element. members: model type -> names of its members.
+    names, models: the name and the model type of each element, in the same order.
+    members: model type -> names of its members.
     left_out: model types that the copy treats as no model, so that nothing is asked about them.
     '''
     known = set(name for names in members.values() for name in names)
@@ -255,8 +256,9 @@ def _checked(source, models, members, left_out=()):
     result = copy.copy(source)
     for name in ('get_param_values', 'get_data_sources', 'get_functions'):
         setattr(result, name, checked(getattr(source, name)))
-    if left_out:
-        result.get_models = lambda **kwargs: [None if m in left_out else m for m in models]
+    # A link's name is reached through its routing, so it would be taken for a setting of that
+    result.enumerate_names = lambda **kwargs: list(names)
+    result.get_models = lambda **kwargs: [None if m in left_out else m for m in models]
     return result
 
 
@@ -865,8 +867,12 @@ class BundleExtractor(SourceExtractor):
         parameters = {m: sorted(_query('find_parameters', find.find_parameters, m)) for m in types}
         either = {m: _without_repeats(inputs[m] + parameters[m]) for m in types}
         members = {m: _query('find_properties', find.find_properties, m) for m in types}
-        members.update((m, self.plugin_members.get(m, ())) for m in left_out)
-        source = _checked(source, models, members, left_out)
+        unknown = [m for m in left_out if m not in self.plugin_members]
+        if unknown:
+            raise BundleError('%s: Source didn\'t say what settings these models have, so the values of others can\'t be '
+                              'told from theirs: %s' % (path, ', '.join(unknown)))
+        members.update((m, self.plugin_members[m]) for m in left_out)
+        source = _checked(source, names, models, members, left_out)
 
         def write(prefix, properties, name, tabulate, *args, **options):
             '''Write a table for each model type, with a row per element and a column per property.'''
