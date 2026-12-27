@@ -97,6 +97,7 @@ If the export can't be complete, it stops with the reason. The reasons are liste
 | `plugin_inputs` | time series and functions | used by a plugin's model, so not exported |
 | `constituent_filters` | types of model | the constituent filters in the project. None is of the kind that Source lets change the flow. Their settings aren't exported. Source's own `PassThroughFilter`, which does nothing, isn't listed |
 | `plugin_constituent_models` | types of model | constituent models from a plugin: generation, filter or in-stream models. The export can't tell whether they change the flow, so the flows may differ from Source |
+| `in_stream_models_unread` | types of data | the export can't read the in-stream constituent models in these in this version of Source, so it can't tell whether any is from a plugin |
 | `constituent_attachments` | time series and functions | used by constituent models, so not exported |
 | `possible_leftovers` | time series and functions | on models that aren't in the network. Probably left over from models that have been replaced, but a plugin's model might use them. Not exported |
 | `leftovers` | time series and functions | left over from models that have been replaced. No effect, so not exported |
@@ -134,7 +135,7 @@ A plugin's model on a catchment, on a link or on the scenario as a whole gives a
 
 * the scenario is empty, or has no subcatchments. Ockwa imports catchment models only;
 * a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
-* a time series or function is on something the export doesn't cover, such as a node or a catchment's area (one on a constituent model, or on a plugin's model of a catchment, a link or the whole scenario, gives a warning instead), or on a property that isn't an input or parameter of its runoff or routing model;
+* a time series or function is on something the export doesn't cover, such as a node or a catchment's area (one on a constituent model, or on a plugin's model of a catchment, a link or the whole scenario, gives a warning instead, but one left on an in-stream constituent model that has been replaced stops the export), or on a property that isn't an input or parameter of its runoff or routing model;
 * several time series, or several functions, are on one property;
 * the project is set to add the runoff from each catchment at the start of its link, not at the end, and a link has routing other than storage routing or straight through routing. If those links all have lag routing or Laurenson lag routing, you can set the project to add the runoff at the end instead. Don't do that for other kinds, such as Muskingum: Source would lose the runoff;
 * a link is deactivated. So is a node, if that changes the flow: a storage, for example, or a node where links join;
@@ -144,7 +145,7 @@ A plugin's model on a catchment, on a link or on the scenario as a whole gives a
 * a link with lag routing holds water at the start of the run;
 * a functional unit is switched off, or two catchments are on the same link, where Source runs only one of them;
 * a time series on a runoff model, a link or its routing has a shorter time step than the run, or one that can't be compared with the run's, such as an irregular one. Source aggregates a shorter one, or won't run the project if no aggregation method is set for it. Use a series with the time step of the run instead. Series on an ordinary gauge, or left over from models that have been replaced, don't stop the export;
-* a constituent filter can change the flow. None of the filters in Source 6.10 can, but a plugin's might. The message names the filter and where it is. Other constituent models don't stop the export;
+* a constituent filter can change the flow. None of the filters in Source 6.10 can, but a plugin's might. The message names the filter and the first few places it is in. Other constituent models don't stop the export;
 * two catchments, or two functional units of a catchment, have the same name.
 
 **Input time series.** It stops if a series is empty, if two series of a data source have the same name, or names that differ only in characters such as `#` or `:`, or if Source runs with a different column of the data from the one of that name.

@@ -602,6 +602,21 @@ def test_the_refusal_says_whose_a_filter_that_changes_flow_is(stub, tmp_path, ow
     assert problem.count('Mill Creek / Crops / TSS') == problem.count('Upper Creek / Crops / TSS') == 1
 
 
+@pytest.mark.parametrize('count, end', [(3, 'Place 1, Place 2, Place 3'), (4, 'Place 1, Place 2, Place 3 and 1 other place'),
+                                        (468, 'Place 1, Place 2, Place 3 and 465 other places')])
+def test_a_filter_in_many_places_names_the_first_few(stub, tmp_path, count, end):
+    stub.model_facts['filters'] = [['Example.Wetland', False, 'Place %d' % (i + 1), True] for i in range(count)]
+    with pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    assert e.value.problems == ['a filter (Example.Wetland, from a plugin) on ' + end]
+
+
+def test_in_stream_models_that_could_not_be_read_give_a_warning(stub, tmp_path):
+    stub.model_facts['unread'] = ['RiverSystem.NewData']
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'in_stream_models_unread': ['RiverSystem.NewData']}
+
+
 def test_other_filters_are_listed_once_by_type(stub, tmp_path):
     stub.model_facts['filters'] = [FILTER, FILTER[:2] + ['Mill Creek / Crops / TSS', False]]
     extract(stub, tmp_path)
@@ -1732,6 +1747,31 @@ def test_unlisted_constituent_models_do_not_change_what_is_said_of_runoff(consti
     assert constituents.owner(Runoff(), monkeypatch, 'Rain') == ['replaced', -1, 'Rain']
 
 
+@pytest.mark.parametrize('maker, kind', [('Plugin.', 'unsure'), ('RiverSystem.', 'replaced')])
+@pytest.mark.parametrize('model', [Runoff, Routing])
+def test_a_plugins_type_of_constituent_data_could_hold_a_runoff_model(constituents, monkeypatch, maker, kind, model):
+    constituents.elements[1].type_name = maker + 'Data'
+    assert constituents.owner(model(), monkeypatch, 'Rain') == [kind, -1, 'Rain']
+
+
+def test_whose_a_constituent_model_is_is_asked_once_for_each_type(constituents, monkeypatch):
+    class OfOneType(SourceObject):
+        asked = 0
+
+        def GetType(self):
+            return the_type
+    the_type = SourceObject('Example.Plugins.PondDecay').GetType()
+    attributes = the_type.Assembly.GetCustomAttributes
+
+    def count(*args):
+        OfOneType.asked += 1
+        return attributes(*args)
+    the_type.Assembly.GetCustomAttributes = count
+    constituents.elements += [_constituent_element(OfOneType(), OfOneType(), 'B') for _ in range(5)]
+    assert constituents.owner(Runoff(), monkeypatch, 'Rain')[0] == 'unsure'
+    assert OfOneType.asked == 1
+
+
 # --- What the export asks of every model
 
 FLOW_MODIFIER = 'RiverSystem.Catchments.Models.IConstituentFilterModelFlowModifier'
@@ -1759,7 +1799,7 @@ def test_the_types_of_all_models_are_given_with_whose_they_are(scenario, monkeyp
 
 def test_elements_without_models_have_no_facts(scenario, monkeypatch):
     scenario.link.FlowRouting = scenario.unit.rainfallRunoffModel = None
-    assert _model_facts(scenario, monkeypatch) == {'types': [], 'filters': []}
+    assert _model_facts(scenario, monkeypatch) == {'types': [], 'filters': [], 'unread': []}
 
 
 @pytest.mark.parametrize('interfaces, changes', [
@@ -1770,6 +1810,32 @@ def test_a_filter_that_changes_flow_is_found_by_its_interface(scenario, monkeypa
     scenario.elements = [_constituent_element(filter_model=wetland, name='Mill Creek')]
     assert _model_facts(scenario, monkeypatch)['filters'] == [
         ['Example.Plugins.Wetland', False, 'Mill Creek / Forest / TSS', changes]]
+
+
+@pytest.mark.parametrize('empty', ['FunctionalUnitData', 'ConstituentModels', 'ConstituentSources', 'Data', 'ProcessingModels'])
+def test_a_project_with_nothing_for_constituents_has_no_filters(scenario, monkeypatch, empty):
+    catchment, link = _constituent_element(), _in_stream_element()
+    models = catchment.FunctionalUnitData[0].ConstituentModels[0]
+    for holder in (catchment, catchment.FunctionalUnitData[0], models, link, link.Data):
+        if empty in vars(holder):
+            setattr(holder, empty, None)
+    scenario.elements = [catchment, link]
+    facts = _model_facts(scenario, monkeypatch)
+    assert facts['filters'] == facts['unread'] == [] and len(facts['types']) == 2
+    assert scenario.owner(Runoff(), monkeypatch)[0] == 'replaced'
+
+
+@pytest.mark.parametrize('missing', ['Data', 'ProcessingModels'])
+def test_in_stream_models_that_source_names_differently_are_reported(scenario, monkeypatch, missing):
+    scenario.elements = [_constituent_element(), _in_stream_element(), _in_stream_element(), _in_stream_element()]
+    for element in scenario.elements[1:3]:
+        delattr(element if missing == 'Data' else element.Data, missing)
+    assert _model_facts(scenario, monkeypatch)['unread'] == ['RiverSystem.Constituents.LinkElementConstituentData']
+
+
+def test_sources_filter_that_does_nothing_is_not_passed_over_if_it_changes_flow(scenario, monkeypatch):
+    scenario.elements = [_constituent_element(filter_model=SourceObject(KNOWN_FILTER, interfaces=[FLOW_MODIFIER]))]
+    assert _model_facts(scenario, monkeypatch)['filters'] == [[KNOWN_FILTER, True, 'A / Forest / TSS', True]]
 
 
 @pytest.mark.parametrize('type_name, assembly, listed', [

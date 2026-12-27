@@ -98,8 +98,8 @@ unknown = []
 plugin_models = unknown_plugin_models() + element_plugin_models()
 # The names of the assemblies of these and of the plugins' other types that are found below
 plugins = set([plugin_of(m) for m in plugin_models])
-# What constituents have that could hold another constituent model: unlisted types, and whether any
-# constituent model is a plugin's
+# What constituents have that could hold another model. Unlisted types of Source's own, or of data from
+# anyone, could hold a constituent model. A plugin's types could hold any model
 unknown_constituents = []
 plugin_constituents = []
 
@@ -132,8 +132,24 @@ def other(target, name, kind='other'):
 
 def constituent(target, name):
     other(target, name, 'constituent')
-    if target is not None and target.GetType().FullName not in constituent_models:
-        (unknown_constituents if is_sources_own(target) else plugin_constituents).append(target.GetType().FullName)
+    if target is not None:
+        check_constituent(target, constituent_models)
+
+checked = {}
+
+def check_constituent(target, known, is_data=False):
+    # Once for each type, as a large project has hundreds of thousands of models
+    kind = target.GetType()
+    if kind in checked:
+        return
+    checked[kind] = True
+    if kind.FullName in known:
+        return
+    own = is_sources_own(target)
+    if own or is_data:
+        unknown_constituents.append(kind.FullName)
+    if not own:
+        plugin_constituents.append(kind.FullName)
 
 constituent_models = [
     'RiverSystem.Catchments.Models.ContaminantGenerationModels.' + name for name in (
@@ -165,8 +181,7 @@ network = scenario.Network
 for element in network.ConstituentsManagement.Elements:
     name = 'constituents of %s' % element.DisplayName
     data = getattr(element, 'Data', None)
-    if element.GetType().FullName not in constituent_data:
-        unknown_constituents.append(element.GetType().FullName)
+    check_constituent(element, constituent_data, True)
     for model in each(data, 'ProcessingModels'):
         constituent(model.Model, name + ' / ' + model.Constituent.Name)
     for played in each(data, 'ConstituentPlayedValues'):
@@ -265,18 +280,21 @@ def path_of(group):
 #   types: [[type, whether it is Source's own], ...], each once
 #   filters: [[type, whether it is Source's own, place, whether it changes the flow], ...], for each
 #     constituent filter but Source's own PassThroughFilter, which does nothing. Source starts with it
+#   unread: [type of constituent data, ...] whose in-stream models couldn't be read
 #
 # A filter changes the flow if it has the interface that Source uses for that, named here as in 6.10.
 # None of Source's own had it.
 #
 # An export promises that the filters were looked at. So nothing on the way to them may be passed over
 # if it is missing, as it would be in a version of Source with other names: that must raise an error.
+# One that is there but null is only empty.
 MODEL_FACTS_SCRIPT = PLUGIN_MODELS_SCRIPT + '''
 import RiverSystem.Constituents.CatchmentElementConstituentData as CatchmentElementConstituentData
 flow_modifier = 'RiverSystem.Catchments.Models.IConstituentFilterModelFlowModifier'
 passes_through = 'RiverSystem.Catchments.Models.ContaminantFilteringModels.PassThroughFilter'
 types = []
 filters = []
+unread = []
 looked_at = {}
 
 def look_at(model):
@@ -290,24 +308,29 @@ def look_at(model):
 network = scenario.Network
 models = [fu.rainfallRunoffModel for c in network.Catchments for fu in c.FunctionalUnits]
 models += [link.FlowRouting for link in network.Links]
-for element in network.ConstituentsManagement.Elements:
-    in_stream = getattr(getattr(element, 'Data', None), 'ProcessingModels', None) or []
-    models += [processing.Model for processing in in_stream]
+for element in network.ConstituentsManagement.Elements or []:
     if not isinstance(element, CatchmentElementConstituentData):
+        if hasattr(element, 'Data') and (element.Data is None or hasattr(element.Data, 'ProcessingModels')):
+            in_stream = [] if element.Data is None else element.Data.ProcessingModels or []
+            models += [processing.Model for processing in in_stream]
+        elif element.GetType().FullName not in unread:
+            unread.append(element.GetType().FullName)
         continue
-    for unit in element.FunctionalUnitData:
-        for constituent in unit.ConstituentModels:
-            for source in constituent.ConstituentSources:
+    for unit in element.FunctionalUnitData or []:
+        for constituent in unit.ConstituentModels or []:
+            for source in constituent.ConstituentSources or []:
                 models.append(source.GenerationModel)
-                if source.FilterModel is None or look_at(source.FilterModel) == [passes_through, True]:
+                if source.FilterModel is None:
                     continue
                 changes_flow = flow_modifier in [i.FullName for i in source.FilterModel.GetType().GetInterfaces()]
+                if not changes_flow and look_at(source.FilterModel) == [passes_through, True]:
+                    continue
                 place = ' / '.join([element.DisplayName, unit.DisplayName, constituent.Constituent.Name])
                 filters.append(look_at(source.FilterModel) + [place, changes_flow])
 for model in models:
     if model is not None:
         look_at(model)
-result = {'types': types, 'filters': filters}
+result = {'types': types, 'filters': filters, 'unread': unread}
 '''
 
 # Lists every use of a time series or function in the scenario, as

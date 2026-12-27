@@ -68,7 +68,7 @@ A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.p
 | Property | Decision | Reason |
 |---|---|---|
 | `FilterModel` | refused if its type has the interface `IConstituentFilterModelFlowModifier`; otherwise a warning with the type | that interface changes quick and slow flow. None of Source's own filters has it. Source's own `PassThroughFilter`, which it starts with and which does nothing, isn't listed. `MODEL_FACTS_SCRIPT` looks at every filter, and the export stops if it can't. **Check that a new version still has the interface under this name** |
-| `GenerationModel`, `ProcessingModels` | exported, for generation and for in-stream models on links; a warning too for a plugin's | no effect on flow, but what a plugin's does isn't known |
+| `GenerationModel`, `ProcessingModels` | exported, for generation and for in-stream models on links; a warning too for a plugin's | no effect on flow, but what a plugin's does isn't known. A warning if a version of Source has other names for `Data` or `ProcessingModels` |
 | Series and functions on these models, or on `ConstituentPlayedValues` | left out with a warning | no effect on flow. So are those of a generation or filter model that has been replaced. Those of an in-stream model that isn't found in the project stop the export, as Source keeps copies of these elsewhere |
 | `ConstituentSources` | exported, however many there are | the table of generation models has a row for each |
 

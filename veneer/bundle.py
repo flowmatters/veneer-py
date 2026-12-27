@@ -97,6 +97,9 @@ WARNINGS = {
                            'change the flow. Their settings are not exported.',
     'plugin_constituent_models': 'These types of constituent model are from a plugin. The export can\'t tell whether they '
                                  'change the flow, so the flows may differ from Source.',
+    'in_stream_models_unread': 'The in-stream constituent models in these kinds of data can\'t be read in this version of '
+                               'Source. The export can\'t tell whether any is from a plugin that changes the flow, so the '
+                               'flows may differ from Source.',
     'constituent_attachments': 'These time series or functions are used by constituent models. They are not exported.',
     'possible_leftovers': 'These time series or functions are on models that aren\'t in the network. They are probably '
                           'left over from models that have been replaced, but a plugin model that the export doesn\'t '
@@ -402,17 +405,25 @@ class BundleExtractor(SourceExtractor):
         for model_type, is_own in facts['types']:
             # Two assemblies can each have a type of one name
             own[model_type] = is_own and own.get(model_type, True)
+        if facts.get('unread'):
+            self._add_warning('in_stream_models_unread', facts['unread'])
+            logger.warning('%s They are: %s', WARNINGS['in_stream_models_unread'], ', '.join(facts['unread']))
         self.model_facts = {'own': own, 'filters': facts['filters']}
 
         places = {}
         for model_type, is_own, place, changes_flow in facts['filters']:
             if changes_flow:
                 places.setdefault((model_type, is_own), []).append(place)
+        def first_of(names):
+            names = _without_repeats(names)
+            more = len(names) - 3
+            return ', '.join(names[:3]) + (' and %d other place%s' % (more, '' if more == 1 else 's') if more > 0 else '')
+
         if places:
             raise BundleError(
                 'The project has constituent filters that can change the flow, which the export can\'t include',
                 problems=['a filter (%s, %s) on %s' % (
-                    model_type, 'part of Source itself' if is_own else 'from a plugin', ', '.join(_without_repeats(names)))
+                    model_type, 'part of Source itself' if is_own else 'from a plugin', first_of(names))
                     for (model_type, is_own), names in places.items()],
                 advice='If the model can do without them, remove them in Source and save the project under a new name')
 
