@@ -11,7 +11,13 @@ of the input set, so in those scripts a % of the script's own is written %%.
 # does Source. Source's own only record, report, hold settings, or take or use snapshots, apart from
 # the input sets' changes, which START_CHANGES_SCRIPT looks at. Names are from Source 6.10, except as
 # noted
+#
+# Also is_sources_own(object): whether its type is part of Source itself, not of a plugin. Source's own
+# assemblies are in one folder and name one company, and only a type whose assembly has both counts. And
+# element_plugin_models(): the models that plugins have put on links and catchments.
 PLUGIN_MODELS_SCRIPT = '''
+from System.Reflection import AssemblyCompanyAttribute
+
 source_plugin_models = ['Source.Debugger.DebuggerConfigurationManager'] + ['RiverSystem.' + name for name in (
     # Saved with the project
     'ScenarioExplorer.ParameterSet.ParameterSetManager', 'ScenarioSets.RecorderSets.RecorderSetManager',
@@ -32,6 +38,31 @@ def unknown_plugin_models():
 
 def plugin_of(target):
     return target.GetType().Assembly.GetName().Name
+
+def origin_of(target):
+    # The folder and company of its assembly, or None if it doesn't state both
+    assembly = target.GetType().Assembly
+    try:
+        location = assembly.Location
+    except Exception:
+        return None                    # one made in memory, which has no file
+    companies = [a.Company for a in assembly.GetCustomAttributes(AssemblyCompanyAttribute, False)]
+    if not location or not companies or not companies[0]:
+        return None
+    # Source gives one folder in capitals for some assemblies and not for others
+    return [location.rsplit('\\\\', 1)[0].lower(), companies[0]]
+
+def is_sources_own(target):
+    own = origin_of(scenario)
+    if own is None:
+        raise Exception("Couldn't tell which models are Source's own")
+    return origin_of(target) == own
+
+def element_plugin_models():
+    network = scenario.Network
+    models = [m for link in network.Links for m in link.PluginDataModels or []]
+    models += [m for c in network.Catchments for m in c.CatchmentModels or []]
+    return [m for m in models if not is_sources_own(m)]
 '''
 
 # Defines find_owner(object): [kind, position among the functional units or links, name].
@@ -44,22 +75,37 @@ def plugin_of(target):
 # replaced for a runoff or link routing model that nothing in the scenario has any more. That can
 # only be said if everything that could have one was looked at, so it depends on every element
 # and model being of a type listed here: these hold no such model except where the script looks.
-# Any other type, eg from a plugin, makes the kind other.
+# Any other type of Source's own, or on a node, makes the kind other.
 #
-# The scenario's own plugin models that aren't part of Source are reported to the user, as what they
-# do isn't known. So they don't make the kind other: it is plugin for something of theirs, and unsure
-# for a model that would be replaced, but that one of them might use. A model that Source itself has
-# added, in a version not checked, is one of them, but no other object of Source's is taken for its.
+# Plugin models on the scenario, links and catchments are reported to the user, as what they do isn't
+# known, and the tables give the types of runoff and routing models. So a plugin's type in those places
+# doesn't make the kind other: it is plugin for something of the plugin's, and unsure for a model that
+# would be replaced, but that the plugin might use. A model that Source itself has added to the
+# scenario, in a version not checked, counts as a plugin's, but no other object of Source's is taken
+# for its.
 OWNERS_SCRIPT = PLUGIN_MODELS_SCRIPT + '''
 import RiverSystem.AbstractFlowRouting as AbstractFlowRouting
 import RiverSystem.Nodes.Gauge.GaugeNodeModel as GaugeNodeModel
 import TIME.Models.RainfallRunoffModel as RainfallRunoffModel
 owners = {}
 unknown = []
+# Plugins can also add models of their own in the PluginDataModels, GroundWaterModels and
+# ForecastModel below
+plugin_models = unknown_plugin_models() + element_plugin_models()
+# The names of the assemblies of these and of the plugins' other types that are found below
+plugins = set([plugin_of(m) for m in plugin_models])
+
+def check_on_node(target, *known):
+    # Nothing else reports a plugin's type here, so it is as unknown as one of Source's own
+    if target is not None and target.GetType().FullName not in known:
+        unknown.append(target.GetType().FullName)
 
 def check(target, *known):
     if target is not None and target.GetType().FullName not in known:
-        unknown.append(target.GetType().FullName)
+        if is_sources_own(target):
+            unknown.append(target.GetType().FullName)
+        else:
+            plugins.add(plugin_of(target))
 
 def check_runoff(model):
     check(model, 'TIME.Models.RainfallRunoff.SimHyd.SimHydCs', 'TIME.Models.RainfallRunoff.GR4J.GR4J',
@@ -68,7 +114,7 @@ def check_runoff(model):
           'RiverSystem.Catchments.Models.RainfallRunoffModels.NullRainfallModel',
           'RiverSystem.Catchments.Models.RainfallRunoffModels.ObservedRunoffModel')
 
-def check_routing(model):
+def check_routing(model, check=check):
     check(model, 'RiverSystem.Flow.StorageRouting', 'RiverSystem.Flow.StraightThroughRouting',
           'RiverSystem.Flow.LaggedFlowRoutingWrapper')
 
@@ -78,10 +124,6 @@ def other(target, name):
 
 def each(target, name):
     return getattr(target, name, None) or []
-
-# Plugins can also add models of their own in the PluginDataModels, GroundWaterModels and
-# ForecastModel below
-plugin_models = unknown_plugin_models()
 
 network = scenario.Network
 for element in network.ConstituentsManagement.Elements:
@@ -103,21 +145,21 @@ for variable in network.FunctionManager.Variables:
 for position, node in enumerate(network.Nodes):
     other(node, 'node ' + node.Name)
     other(node.NodeModel, 'node ' + node.Name)
-    check(node, 'RiverSystem.Node')
-    check(node.NodeModel, 'RiverSystem.Nodes.Confluence.ConfluenceNodeModel',
-          'RiverSystem.Nodes.Gauge.GaugeNodeModel', 'RiverSystem.Nodes.WeirNodeModel')
-    check(node.FlowPartitioning)
+    check_on_node(node, 'RiverSystem.Node')
+    check_on_node(node.NodeModel, 'RiverSystem.Nodes.Confluence.ConfluenceNodeModel',
+                  'RiverSystem.Nodes.Gauge.GaugeNodeModel', 'RiverSystem.Nodes.WeirNodeModel')
+    check_on_node(node.FlowPartitioning)
     # A weir has a reach with its own routing, which isn't among the links
     reach = getattr(node.NodeModel, 'UpstreamReach', None)
     if reach is not None:
         other(reach, 'the reach upstream of node ' + node.Name)
         other(reach.FlowRouting, 'the reach upstream of node ' + node.Name)
-        check(reach, 'RiverSystem.WeirUpstreamReach')
-        check_routing(reach.FlowRouting)
+        check_on_node(reach, 'RiverSystem.WeirUpstreamReach')
+        check_routing(reach.FlowRouting, check_on_node)
     if isinstance(node.NodeModel, GaugeNodeModel):
         owners[node.NodeModel] = ['gauge', position, 'node ' + node.Name]
         # The type a gauge starts with
-        check(node.NodeModel.ForecastModel, 'RiverSystem.Operations.ForecastModels.TrendForecastModel')
+        check_on_node(node.NodeModel.ForecastModel, 'RiverSystem.Operations.ForecastModels.TrendForecastModel')
 units = 0
 for c in network.Catchments:
     other(c, 'catchment ' + c.DisplayName)
@@ -145,10 +187,6 @@ for position, link in enumerate(network.Links):
     if link.FlowRouting is not None:
         owners[link.FlowRouting] = ['routing', position, link.DisplayName]
 
-def folder_of(target):
-    # Source's own assemblies are together in one folder, and plugins in others
-    return target.GetType().Assembly.Location.rsplit('\\\\', 1)[0]
-
 def find_owner(usage):
     target = None if usage.ReflectedItem is None else usage.ReflectedItem.TargetObject
     if target is None:
@@ -160,13 +198,12 @@ def find_owner(usage):
         return ['plugin', -1, name]
     if not isinstance(target, (RainfallRunoffModel, AbstractFlowRouting)):
         # With an unknown element or model, it could belong to that instead
-        if (not unknown and plugin_of(target) in [plugin_of(m) for m in plugin_models]
-                and folder_of(target) != folder_of(scenario)):
+        if not unknown and plugin_of(target) in plugins and not is_sources_own(target):
             return ['plugin', -1, name]
         return ['other', -1, name]
     if unknown:
         return ['other', -1, name + ' (not found in the model, but ' + unknown[0] + ' might use it)']
-    return ['unsure' if plugin_models else 'replaced', -1, name]
+    return ['unsure' if plugins else 'replaced', -1, name]
 
 def property_of(usage):
     ri = usage.ReflectedItem
@@ -322,9 +359,10 @@ def is_storage_routing(routing):
 #   missing, unreadable: that input set's file isn't there, or its changes can't be read
 #   snapshot, operations: the run starts from a saved state, or uses operations data
 #   plugin: a plugin's model, named by its type, which could act during a run, on what can't be told
-#   catchment, link, groundwater: a catchment has a model of its own, or a link has one from a
-#     plugin or for groundwater. These act in each time step, and no table states them. A run uses
+#   catchment, link, groundwater: a catchment or a link has a model, or a link one for groundwater,
+#     that is part of Source itself. These act in each time step, and no table states them. A run uses
 #     a link's groundwater model only if it is the active one and the routing is storage routing
+#   plugin on catchment, plugin on link, plugin groundwater: the same, but the model is a plugin's
 #
 # GetInstructions gives the lines a run applies. Lines starting with // are comments. The changes
 # of the parent input set count even if they aren't linked to this set's: Source 6.10 then leaves
@@ -376,16 +414,16 @@ operations = scenario.OperationsMaster
 if operations is not None and operations.OperationsEnabled:
     result.append(['operations', '', 0])
 
-def add_models(kind, element, models):
+def add_models(kind, plugin_kind, element, models):
     for model in models or []:
-        result.append([kind, element.DisplayName, model.GetType().FullName])
+        result.append([kind if is_sources_own(model) else plugin_kind, element.DisplayName, model.GetType().FullName])
 
 for c in scenario.Network.Catchments:
-    add_models('catchment', c, c.CatchmentModels)
+    add_models('catchment', 'plugin on catchment', c, c.CatchmentModels)
 for link in scenario.Network.Links:
-    add_models('link', link, link.PluginDataModels)
+    add_models('link', 'plugin on link', link, link.PluginDataModels)
     if link.ActiveGroundwaterModel is not None and is_storage_routing(link.FlowRouting):
-        add_models('groundwater', link, [link.ActiveGroundwaterModel])
+        add_models('groundwater', 'plugin groundwater', link, [link.ActiveGroundwaterModel])
 
 for m in unknown_plugin_models():
     result.append(['plugin', m.GetType().FullName, plugin_of(m)])

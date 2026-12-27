@@ -54,8 +54,8 @@ def _safe(name):
 
 
 # Methods that scripts call only to look something up
-LOOKUPS = {'append', 'endswith', 'insert', 'join', 'replace', 'rsplit', 'splitlines', 'startswith', 'strip',
-           'Exists', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetName', 'GetRSScenarios',
+LOOKUPS = {'add', 'append', 'endswith', 'insert', 'join', 'lower', 'replace', 'rsplit', 'splitlines', 'startswith', 'strip',
+           'Exists', 'GetCustomAttributes', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetName', 'GetRSScenarios',
            'GetTimeSpan', 'GetType', 'GetUsedTimeSeries', 'GetValue', 'SmallerTimeStep'}
 
 
@@ -1248,20 +1248,38 @@ class SourceObject:
         self.type_name = type_name or self.type_name
         self.__dict__.update(attributes)
 
-    @property
-    def plugin(self):
-        '''The name of the assembly its type is from.'''
-        return self.type_name.split('.')[0]
-
+    # The assembly its type is from: its name, file and company. Worked out from the type if not given
+    assembly = location = None
+    company = 'by assembly'
     interfaces = ()
     base_type = None
 
     def GetType(self):
+        name = self.assembly or self.type_name.split('.')[0]
+        own = name.split('.')[0] in ('RiverSystem', 'TIME', 'Source')
+        location = 'C:\\Source\\%s%s.dll' % ('' if own else 'Plugins\\', name) if self.location is None else self.location
+        company = ('Maker' if own else 'Someone else') if self.company == 'by assembly' else self.company
+
+        def attributes(kind, inherit):
+            assert kind is CompanyAttribute
+            return [] if company is None else [SourceObject(Company=company)]
         return SourceObject(FullName=self.type_name, BaseType=self.base_type,
                             GetInterfaces=lambda: [SourceObject(Name=n) for n in self.interfaces],
-                            Assembly=SourceObject(
-                                GetName=lambda: SourceObject(Name=self.plugin), Location='C:\\Source\\%s%s.dll' % (
-                                    '' if self.plugin in ('RiverSystem', 'TIME', 'Source') else 'Plugins\\', self.plugin)))
+                            Assembly=SourceObject(GetName=lambda: SourceObject(Name=name), Location=location,
+                                                  GetCustomAttributes=attributes))
+
+
+class CompanyAttribute:
+    '''Stands for .NET's AssemblyCompanyAttribute.'''
+
+
+@pytest.fixture(autouse=True)
+def reflection(monkeypatch):
+    '''What the scripts import from .NET to tell whose a type is.'''
+    for name, contents in (('System', {'__path__': []}), ('System.Reflection', {'AssemblyCompanyAttribute': CompanyAttribute})):
+        module = types.ModuleType(name)
+        module.__dict__.update(contents)
+        monkeypatch.setitem(sys.modules, name, module)
 
 
 class Runoff(SourceObject):
@@ -1372,38 +1390,77 @@ def test_the_reach_upstream_of_a_weir_is_part_of_the_model(scenario, monkeypatch
 
 
 def _change(*path):
-    def change(scenario):
+    def change(scenario, maker):
         target = scenario
         for name in path[:-1]:
             target = target[name] if isinstance(name, int) else getattr(target, name)
-        target.type_name = 'Plugin.' + path[-1]
+        target.type_name = maker + path[-1]
     return change
 
 
-@pytest.mark.parametrize('change', [
-    _change('unit', 'Unit'), _change('link', 'Link'), _change('nodes', 0, 'Node'), _change('catchment', 'Catchment'),
-    _change('nodes', 0, 'NodeModel', 'Weir'), _change('link', 'FlowRouting', 'Wrapper'),
-    _change('unit', 'rainfallRunoffModel', 'Wrapper'),
-    lambda s: setattr(s.nodes[0], 'NodeModel', _weir(Routing('Plugin.Wrapper'))),
-    lambda s: setattr(s.nodes[0], 'FlowPartitioning', SourceObject('Plugin.Partitioning')),
-    lambda s: s.catchment.CatchmentModels.append(SourceObject('Plugin.CatchmentModel')),
-    lambda s: s.link.PluginDataModels.append(SourceObject('Plugin.LinkData')),
-    lambda s: s.link.GroundWaterModels.append(SourceObject('Plugin.Groundwater')),
-    lambda s: setattr(s.nodes[1].NodeModel, 'ForecastModel', SourceObject('Plugin.Forecast'))])
+UNKNOWN_ON_NODES = [
+    _change('nodes', 0, 'Node'), _change('nodes', 0, 'NodeModel', 'Weir'),
+    lambda s, maker: setattr(s.nodes[0], 'NodeModel', _weir(Routing(maker + 'Wrapper'))),
+    lambda s, maker: setattr(s.nodes[0], 'FlowPartitioning', SourceObject(maker + 'Partitioning')),
+    lambda s, maker: setattr(s.nodes[1].NodeModel, 'ForecastModel', SourceObject(maker + 'Forecast'))]
+UNKNOWN_ELSEWHERE = [
+    _change('unit', 'Unit'), _change('link', 'Link'), _change('catchment', 'Catchment'),
+    _change('link', 'FlowRouting', 'Wrapper'), _change('unit', 'rainfallRunoffModel', 'Wrapper'),
+    lambda s, maker: s.catchment.CatchmentModels.append(SourceObject(maker + 'CatchmentModel')),
+    lambda s, maker: s.link.PluginDataModels.append(SourceObject(maker + 'LinkData')),
+    lambda s, maker: s.link.GroundWaterModels.append(SourceObject(maker + 'Groundwater'))]
+
+
+@pytest.mark.parametrize('maker, change', [('RiverSystem.Unlisted.', c) for c in UNKNOWN_ON_NODES + UNKNOWN_ELSEWHERE] + [
+    ('Plugin.', c) for c in UNKNOWN_ON_NODES])
 @pytest.mark.parametrize('model', [Runoff, Routing])
-def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, monkeypatch, change, model):
-    change(scenario)
+def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, monkeypatch, maker, change, model):
+    change(scenario, maker)
     kind, _, name = scenario.owner(model(), monkeypatch, 'A - Forest:Rain')
-    assert kind == 'other' and 'A - Forest:Rain' in name and 'Plugin.' in name
+    assert kind == 'other' and 'A - Forest:Rain' in name and maker in name
+
+
+@pytest.mark.parametrize('change', UNKNOWN_ELSEWHERE)
+@pytest.mark.parametrize('model', [Runoff, Routing])
+def test_a_model_that_a_plugins_type_on_an_element_could_hold_may_be_left_over(scenario, monkeypatch, change, model):
+    change(scenario, 'Plugin.')
+    assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain') == ['unsure', -1, 'A - Forest:Rain']
+    # Nothing is known of what an unlisted type of Source's own holds, whatever plugins there are
+    scenario.nodes[0].FlowPartitioning = SourceObject('RiverSystem.Unlisted')
+    assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain')[0] == 'other'
+
+
+@pytest.mark.parametrize('assembly, kind', [('Example.Plugins', 'unsure'), ('RiverSystem.Example', 'other')])
+def test_leftovers_beside_an_unknown_model(scenario, monkeypatch, assembly, kind):
+    scenario.unit.rainfallRunoffModel = Runoff('Example.Plugins.WetPlainModel', assembly=assembly)
+    assert scenario.owner(scenario.unit.rainfallRunoffModel, monkeypatch)[0] == 'runoff'
+    assert scenario.owner(Runoff(), monkeypatch, 'A - Forest:Rain')[0] == kind
 
 
 @pytest.mark.parametrize('model', [Runoff, Routing])
 def test_a_model_that_only_a_plugin_of_the_scenario_could_hold_is_not_a_problem(scenario, monkeypatch, model):
     scenario.plugins.append(SourceObject('Plugin.ScenarioData'))
     assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain') == ['unsure', -1, 'A - Forest:Rain']
-    scenario.link.PluginDataModels.append(SourceObject('Plugin.LinkData'))
-    kind, _, name = scenario.owner(model(), monkeypatch, 'A - Forest:Rain')
-    assert kind == 'other' and 'Plugin.LinkData' in name
+    data = SourceObject('Plugin.LinkData')
+    scenario.link.PluginDataModels.append(data)
+    assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain') == ['unsure', -1, 'A - Forest:Rain']
+    assert scenario.owner(data, monkeypatch, 'Data') == ['plugin', -1, 'Data']
+
+
+@pytest.mark.parametrize('place', ['link', 'catchment'])
+def test_a_use_on_an_elements_plugin_belongs_to_the_plugin(scenario, monkeypatch, place):
+    plugin = SourceObject('Example.Plugins.Leak', assembly='Example.Plugins')
+    (scenario.link.PluginDataModels if place == 'link' else scenario.catchment.CatchmentModels).append(plugin)
+    assert scenario.owner(plugin, monkeypatch, 'Leak')[0] == 'plugin'
+    part = SourceObject('Example.Plugins.LeakTable', assembly='Example.Plugins')
+    assert scenario.owner(part, monkeypatch, 'Table')[0] == 'plugin'
+
+
+@pytest.mark.parametrize('place', ['link', 'catchment'])
+def test_a_use_on_an_elements_model_of_source_itself_stops_the_export(scenario, monkeypatch, place):
+    model = SourceObject('RiverSystem.Example.Leak', assembly='RiverSystem.Example')
+    (scenario.link.PluginDataModels if place == 'link' else scenario.catchment.CatchmentModels).append(model)
+    assert scenario.owner(model, monkeypatch, 'Leak')[0] == 'other'
 
 
 def test_other_objects_of_source_itself_do_not_belong_to_a_model_it_has_added(scenario, monkeypatch):
@@ -1420,6 +1477,9 @@ def test_what_belongs_to_a_plugin_of_the_scenario_is_told_apart(scenario, monkey
     assert scenario.owner(data, monkeypatch, 'Data')[0] == scenario.owner(part, monkeypatch, 'Part')[0] == 'plugin'
     assert scenario.owner(SourceObject('Another.Part'), monkeypatch)[0] == 'other'
     assert scenario.owner(scenario.nodes[0], monkeypatch)[0] == 'other'
+    # One on a link doesn't change that
+    scenario.link.PluginDataModels.append(SourceObject('Plugin.LinkData'))
+    assert scenario.owner(part, monkeypatch, 'Part')[0] == 'plugin'
     # The part could be of the node's model instead
     scenario.nodes[0].NodeModel = NodeModel('Plugin.Weir')
     assert scenario.owner(data, monkeypatch, 'Data')[0] == 'plugin'
@@ -1458,8 +1518,12 @@ def test_a_runoff_model_a_generation_model_uses_is_not_called_replaced(scenario,
     (['snapshot', '', 0], ['snapshot']),
     (['operations', '', 0], ['operations']),
     (['catchment', 'Upper', 'Example.Model'], ['catchment Upper', 'Example.Model', 'flow', 'remove']),
-    (['link', 'Reach 1', 'Example.Model'], ['link Reach 1', 'Example.Model', 'plugin', 'remove']),
-    (['groundwater', 'Reach 1', 'Some.LinkFlux'], ['link Reach 1', 'groundwater', 'Some.LinkFlux', 'flow', 'remove'])])
+    (['catchment', 'Upper', 'Example.Model'], ['(Example.Model, part of Source itself)']),
+    (['link', 'Reach 1', 'Example.Model'], ['link Reach 1', '(Example.Model, part of Source itself)', 'remove']),
+    (['groundwater', 'Reach 1', 'Some.LinkFlux'], [
+        'link Reach 1', 'groundwater', '(Some.LinkFlux, part of Source itself)', 'flow', 'remove']),
+    (['plugin groundwater', 'Reach 1', 'Some.LinkFlux'], [
+        'link Reach 1', 'groundwater', '(Some.LinkFlux, from a plugin)', 'flow', 'remove'])])
 def test_changes_source_makes_when_a_run_starts_stop_the_export(stub, tmp_path, change, words):
     stub.input_sets = ['Base', 'Dry']; stub.selected = 'Dry'; stub.start_changes = [change]
     with pytest.raises(BundleError) as e:
@@ -1479,9 +1543,53 @@ def test_unrecognised_plugins_give_a_warning(stub, tmp_path, caplog):
 
 
 def test_a_plugin_does_not_hide_a_change_with_a_known_effect(stub, tmp_path):
-    stub.start_changes = [['plugin', 'Example.Totaliser', 'Example.Plugin'], ['link', 'Reach 1', 'Example.Model']]
+    stub.start_changes = [['plugin', 'Example.Totaliser', 'Example.Plugin'], ['groundwater', 'Reach 1', 'Example.Model']]
     with pytest.raises(BundleError, match='link Reach 1'):
         extract(stub, tmp_path)
+
+
+def test_plugins_on_links_and_catchments_give_warnings(stub, tmp_path, caplog):
+    stub.start_changes = [['plugin on link', 'Long Reach', 'Example.Plugins.Leak'],
+                          ['plugin on link', 'Far Reach', 'Example.Plugins.Leak'],
+                          ['plugin on catchment', 'Upper Creek', 'Example.Plugins.Dam']]
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {
+        'plugins_on_links': ['Long Reach', 'Far Reach'],
+        'plugins_on_catchments': ['Upper Creek'],
+        'plugin_types_on_elements': ['Example.Plugins.Leak', 'Example.Plugins.Dam']}
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 3 and messages[0].endswith('downstream may differ from Source. They are: Long Reach, Far Reach')
+
+
+def test_only_the_elements_that_have_a_plugin_are_warned_of(stub, tmp_path):
+    stub.start_changes = [['plugin on catchment', 'Upper Creek', 'Example.Plugins.Dam']]*2
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {
+        'plugins_on_catchments': ['Upper Creek'], 'plugin_types_on_elements': ['Example.Plugins.Dam']}
+
+
+@pytest.mark.parametrize('kind', ['catchment', 'link', 'groundwater'])
+def test_sources_own_models_on_elements_still_stop_the_export(stub, tmp_path, kind):
+    stub.start_changes = [[kind, 'Long Reach', 'RiverSystem.Example'],
+                          ['plugin on link', 'Far Reach', 'Example.Plugins.Leak']]
+    with pytest.raises(BundleError, match='Long Reach') as e:
+        extract(stub, tmp_path)
+    assert 'Far Reach' not in str(e.value)
+
+
+def test_a_plugin_on_a_link_is_not_listed_with_those_of_the_scenario(stub, tmp_path):
+    stub.start_changes = [['plugin on link', 'Long Reach', 'Example.Plugins.Leak']]
+    extract(stub, tmp_path)
+    assert 'unrecognised_plugins' not in warnings_of(tmp_path)
+
+
+@pytest.mark.parametrize('what', ['time series', 'function'])
+def test_a_fed_plugin_on_a_link_only_warns(stub, tmp_path, what):
+    stub.start_changes = [['plugin on link', 'Long Reach', 'Example.Plugins.Leak']]
+    stub.other_uses = [[what, 'plugin', -1, 'Example.Plugins.Leak', 'Rate', 'Leak rate', True]]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path)['plugin_inputs'] == ['Leak rate']
 
 
 def test_every_change_at_the_start_of_a_run_is_reported(stub, tmp_path):
@@ -1717,6 +1825,7 @@ def _start_changes(sets, current, plugins=(), snapshot=False, operations=False, 
                            ParameterSets=list(entries.values()))
     recorder = SourceObject('RiverSystem.Utils.RecorderPlugin', interfaces=['IPluginAfterStep`1'])
     scenario = SourceObject(
+        'RiverSystem.RiverSystemScenario',
         AllPluginDataModels=[manager, recorder] + list(plugins),
         Network=SourceObject(InputSets=list(objects.values()), Catchments=list(catchments), Links=list(links)),
         OperationsMaster=None if operations is None else SourceObject(OperationsEnabled=operations),
@@ -1774,14 +1883,83 @@ def _link(name, models=(), active=None, plugins=(), routing=Routing()):
                         ActiveGroundwaterModel=active, FlowRouting=routing)
 
 
-def test_models_in_catchments_and_links_are_found():
-    model = SourceObject('Example.Model')
-    catchments = [SourceObject(DisplayName='Lower', CatchmentModels=None),
-                  SourceObject(DisplayName='Upper', CatchmentModels=[model, model])]
-    links = [_link('Reach 1', plugins=[model]), _link('Reach 2')]
-    assert _start_changes({'Dry': ([], False, None, False)}, 'Dry', catchments=catchments, links=links) == [
-        ['catchment', 'Upper', 'Example.Model'], ['catchment', 'Upper', 'Example.Model'],
-        ['link', 'Reach 1', 'Example.Model']]
+NO_CHANGES = {'Dry': ([], False, None, False)}
+
+
+def _example_models():
+    """A plugin's model, and one of Source's own."""
+    return (SourceObject('Example.Plugins.Leak', assembly='Example.Plugins'),
+            SourceObject('RiverSystem.Example.Leak', assembly='RiverSystem.Example'))
+
+
+def test_a_plugins_model_on_a_link_is_told_from_sources_own():
+    plugins, own = _example_models()
+    links = [_link('Long Reach', plugins=[plugins, own]), _link('Far Reach')]
+    assert _start_changes(NO_CHANGES, 'Dry', links=links) == [
+        ['plugin on link', 'Long Reach', 'Example.Plugins.Leak'], ['link', 'Long Reach', 'RiverSystem.Example.Leak']]
+
+
+def test_a_plugins_model_on_a_catchment_is_told_from_sources_own():
+    plugins, own = _example_models()
+    catchments = [SourceObject(DisplayName='Lower Creek', CatchmentModels=None),
+                  SourceObject(DisplayName='Upper Creek', CatchmentModels=[plugins, own])]
+    assert _start_changes(NO_CHANGES, 'Dry', catchments=catchments) == [
+        ['plugin on catchment', 'Upper Creek', 'Example.Plugins.Leak'],
+        ['catchment', 'Upper Creek', 'RiverSystem.Example.Leak']]
+
+
+def test_a_plugins_groundwater_model_is_told_from_sources_own():
+    plugins, own = _example_models()
+    links = [_link('Long Reach', [plugins], plugins), _link('Far Reach', [own], own), _link('inactive', [plugins])]
+    assert _start_changes(NO_CHANGES, 'Dry', links=links) == [
+        ['plugin groundwater', 'Long Reach', 'Example.Plugins.Leak'],
+        ['groundwater', 'Far Reach', 'RiverSystem.Example.Leak']]
+
+
+def _plugin_models_script(**scenario):
+    variables = {'scenario': SourceObject('RiverSystem.RiverSystemScenario', **scenario)}
+    exec(veneer.bundle_scripts.PLUGIN_MODELS_SCRIPT, variables)
+    return variables
+
+
+@pytest.mark.parametrize('location, company, own', [
+    (r'C:\Source\RiverSystem.Extra.dll', 'Maker', True),
+    (r'c:\source\RiverSystem.Extra.dll', 'Maker', True),               # as Source itself reports it
+    (r'C:\Source\Example.Plugins.dll', 'Someone else', False),        # a plugin put in Source's folder
+    (r'C:\Plugins\RiverSystem.Extra.dll', 'Maker', False),            # a plugin with a name like Source's
+    ('', 'Maker', False), (r'C:\Source\Extra.dll', '', False), (r'C:\Source\Extra.dll', None, False)])
+def test_what_is_sources_own(location, company, own):
+    script = _plugin_models_script(location=r'C:\Source\RiverSystem.dll', company='Maker')
+    assert script['is_sources_own'](SourceObject('Some.Type', location=location, company=company)) is own
+
+
+@pytest.mark.parametrize('scenario', [{'company': ''}, {'company': None}, {'location': ''}])
+def test_nothing_is_told_apart_if_sources_own_assembly_does_not_say_whose_it_is(scenario):
+    script = _plugin_models_script(**scenario)
+    for target in (SourceObject('Some.Type', **scenario), SourceObject('Some.Type')):
+        with pytest.raises(Exception, match="Couldn't tell which models are Source's own"):
+            script['is_sources_own'](target)
+
+
+def test_the_export_stops_if_it_cannot_tell_which_models_are_sources_own(stub, tmp_path, monkeypatch):
+    def failing(script):
+        if 'GetInstructions' in script:
+            raise Exception({'Message': "Couldn't tell which models are Source's own", 'InnerException': None})
+        return run(script)
+    run = stub.model._safe_run
+    monkeypatch.setattr(stub.model, '_safe_run', failing)
+    with pytest.raises(BundleError, match="Couldn't tell which models are Source's own"):
+        extract(stub, tmp_path)
+
+
+def test_the_plugin_models_of_every_link_and_catchment_are_found():
+    plugins, own = _example_models()
+    other = SourceObject('Example.Plugins.Dam', assembly='Example.Plugins')
+    script = _plugin_models_script(Network=SourceObject(
+        Links=[_link('Long Reach', plugins=[own, plugins]), SourceObject(PluginDataModels=None)],
+        Catchments=[SourceObject(CatchmentModels=None), SourceObject(CatchmentModels=[other, own])]))
+    found = script['element_plugin_models']()
+    assert len(found) == 2 and found[0] is plugins and found[1] is other
 
 
 def test_only_a_groundwater_model_that_a_run_uses_is_found():
@@ -1814,7 +1992,7 @@ SEVERAL_PROBLEMS = [
     ('start_changes', [['link', 'Reach 1; lower', 'Example.Model'], ['snapshot', '', 0]],
      "Source would change the model when a run starts, so the exported values might not be the ones a run uses",
      ['the run is set to start from a snapshot (a saved state). Turn that off in Source',
-      "link Reach 1; lower has a model from a plugin (Example.Model), which can change the link during a run. The export "
+      "link Reach 1; lower has a model (Example.Model, part of Source itself) that can change the link during a run. The export "
       "can't include it. If the model isn't needed, remove it and save the project under a new name"], ''),
     ('unstated', [['losses', 'link 1; upper'], ['unit off', 'A / Crop'], ['losses', 'link 2']],
      "The project has settings that the export can't include, and that change the flow in a run or prevent one",

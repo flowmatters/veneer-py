@@ -86,6 +86,11 @@ UNSTATED = {
 WARNINGS = {
     'unrecognised_plugins': 'The project uses plugin models that the export doesn\'t recognise. The export can\'t tell '
                             'what they change, so the flows in Ockwa may differ from Source.',
+    'plugins_on_links': 'These links have a model from a plugin, which can change the link during a run. It is not '
+                        'exported, so the flows in these links and downstream may differ from Source.',
+    'plugins_on_catchments': 'These catchments have a model from a plugin, which can change their flow during a run. It '
+                             'is not exported, so the flows from these catchments and downstream may differ from Source.',
+    'plugin_types_on_elements': 'These are the plugin models on links and catchments.',
     'plugin_inputs': 'These time series or functions are used by a plugin model that the export doesn\'t recognise. They '
                      'are not exported.',
     'possible_leftovers': 'These time series or functions are on models that aren\'t in the network. They are probably '
@@ -301,14 +306,20 @@ class BundleExtractor(SourceExtractor):
         response = _query('changes made when a run starts', model._safe_run, script)['Response']
 
         problems = []
-        plugins = []
+        # The names for each warning, by its code
+        plugins = {'unrecognised_plugins': [], 'plugins_on_links': [], 'plugins_on_catchments': [],
+                   'plugin_types_on_elements': []}
         elements = {}
         # The last of each is the type of model for one on an element, or the plugin of a plugin's
         for kind, name, count in model.simplify_response(response) or []:
             if kind == 'plugin':
-                plugins.append('%s (%s)' % (name, count))
+                plugins['unrecognised_plugins'].append('%s (%s)' % (name, count))
                 continue
-            if kind in ('catchment', 'link', 'groundwater'):
+            if kind in ('plugin on link', 'plugin on catchment'):
+                plugins['plugins_on_links' if kind == 'plugin on link' else 'plugins_on_catchments'].append(name)
+                plugins['plugin_types_on_elements'].append(count)
+                continue
+            if kind in ('catchment', 'link', 'groundwater', 'plugin groundwater'):
                 elements.setdefault((kind, count), []).append(name)
                 continue
             changes = '%d change%s' % (count, '' if count == 1 else 's')
@@ -332,21 +343,27 @@ class BundleExtractor(SourceExtractor):
             }[kind])
         for (kind, model_type), names in elements.items():
             names = _without_repeats(names)
+            groundwater = ('link%s %s ha%s a groundwater model (%s), which moves water between the link and the '
+                           'groundwater and so changes the flow in the link')
+            # Whose the model is, so that a plugin's that was taken for Source's own can be noticed
+            whose = 'from a plugin' if kind == 'plugin groundwater' else 'part of Source itself'
             problems.append({
                 'catchment': 'catchment%s %s ha%s a catchment model (%s), which runs in every time step and can '
                              'change the flow from the catchment',
-                'link': 'link%s %s ha%s a model from a plugin (%s), which can change the link during a run',
-                'groundwater': 'link%s %s ha%s a groundwater model (%s), which moves water between the link and the '
-                               'groundwater and so changes the flow in the link',
-            }[kind] % ('s' if len(names) > 1 else '', ', '.join(names), 've' if len(names) > 1 else 's', model_type)
+                'link': 'link%s %s ha%s a model (%s) that can change the link during a run',
+                'groundwater': groundwater,
+                'plugin groundwater': groundwater,
+            }[kind] % ('s' if len(names) > 1 else '', ', '.join(names), 've' if len(names) > 1 else 's',
+                       '%s, %s' % (model_type, whose))
                 + '. The export can\'t include it. If the model isn\'t needed, remove it and save the project under a '
                   'new name')
         if problems:
             raise BundleError('Source would change the model when a run starts, so the exported values might not be '
                               'the ones a run uses', problems=problems)
-        if plugins:
-            self._add_warning('unrecognised_plugins', plugins)
-            logger.warning('%s They are: %s', WARNINGS['unrecognised_plugins'], ', '.join(_without_repeats(plugins)))
+        for code, names in plugins.items():
+            if names:
+                self._add_warning(code, names)
+                logger.warning('%s They are: %s', WARNINGS[code], ', '.join(_without_repeats(names)))
 
     def _check_unstated(self):
         '''Refuse a project with settings that change the flow in a run and that no table states.'''

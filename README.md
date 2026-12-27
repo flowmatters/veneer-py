@@ -91,8 +91,11 @@ If the export can't be complete, it stops with the reason. The reasons are liste
 | Code | Items | Meaning |
 |---|---|---|
 | `unrecognised_plugins` | types of model, each with its plugin | a plugin that isn't part of Source has added a model to the scenario, or adds one to every project it is loaded with. The export can't tell what it changes, so the flows in Ockwa may differ from Source. With `--with-results`, the flows include what the plugin did in the run |
-| `plugin_inputs` | time series and functions | used by such a plugin's model, so not exported |
-| `possible_leftovers` | time series and functions | on models that aren't in the network. Probably left over from models that have been replaced, but such a plugin might use them. Not exported |
+| `plugins_on_links` | links | a plugin has put a model on these links, which can change the link during a run. It isn't exported, so the flows in these links and downstream may differ from Source |
+| `plugins_on_catchments` | catchments | the same for catchments, whose flow the model can change |
+| `plugin_types_on_elements` | types of model | the plugin models on those links and catchments |
+| `plugin_inputs` | time series and functions | used by a plugin's model, so not exported |
+| `possible_leftovers` | time series and functions | on models that aren't in the network. Probably left over from models that have been replaced, but a plugin's model might use them. Not exported |
 | `leftovers` | time series and functions | left over from models that have been replaced. No effect, so not exported |
 | `gauge_observations` | gauges | observed flow on a gauge that doesn't adjust flow. No effect, so not exported |
 | `ignored_input_set_data` | data sources | data for an input set that Source ignores in a run. See Input sets below |
@@ -113,10 +116,10 @@ The exported values must be the ones a run in Source would use, so what happens 
 * the current input set, or one it inherits from, holds changes to the model, typed in or read from a file, or its file is missing or can't be read;
 * the run starts from a snapshot;
 * the scenario is set up for river operations;
-* a catchment has a catchment model, or a link has a model from a plugin;
+* a catchment has a catchment model, or a link a model added to it, that is part of Source itself. The message says so;
 * a link with storage routing has an active groundwater model, including Source's own. It moves water between the link and the groundwater, which changes the flow. Groundwater models that a run doesn't use don't matter.
 
-A plugin's model that belongs to the scenario as a whole, not to a catchment or link, gives a warning instead.
+A plugin's model on a catchment, on a link or on the scenario as a whole gives a warning instead, unless it is a link's active groundwater model. A model counts as Source's own if its file is in Source's folder and names the same company as Source's main file.
 
 **Input sets.** The export uses the project's current input set. It stops if:
 
@@ -128,7 +131,7 @@ A plugin's model that belongs to the scenario as a whole, not to a catchment or 
 
 * the scenario is empty, or has no subcatchments. Ockwa imports catchment models only;
 * a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
-* a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model (one on a plugin's model of the whole scenario gives a warning instead), or on a property that isn't an input or parameter of its runoff or routing model;
+* a time series or function is on something the export doesn't cover, such as a node, a catchment's area or a constituent model (one on a plugin's model of a catchment, a link or the whole scenario gives a warning instead), or on a property that isn't an input or parameter of its runoff or routing model;
 * several time series, or several functions, are on one property;
 * the project is set to add the runoff from each catchment at the start of its link, not at the end, and a link has routing other than storage routing or straight through routing. If those links all have lag routing or Laurenson lag routing, you can set the project to add the runoff at the end instead. Don't do that for other kinds, such as Muskingum: Source would lose the runoff;
 * a link is deactivated. So is a node, if that changes the flow: a storage, for example, or a node where links join;
