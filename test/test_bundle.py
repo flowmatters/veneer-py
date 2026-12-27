@@ -46,6 +46,9 @@ def _response(value):
     '''value as Veneer returns the result of a script.'''
     if isinstance(value, (list, tuple)):
         return {'__type': 'ListResponse', 'Value': [_response(v) for v in value]}
+    if isinstance(value, dict):
+        return {'__type': 'DictResponse', 'Entries': [
+            {'Key': _response(k), 'Value': _response(v)} for k, v in value.items()]}
     return {'__type': 'SimpleResponse', 'Value': value}
 
 
@@ -227,6 +230,9 @@ class StubModel:
                              for prop, names in row.functions.items() for name in names.split(',')]
             # The last item tells apart time series, or functions, of one name
             result = _response([u if len(u) == 8 else u + [u[5]] for u in uses])
+        elif 'IConstituentFilterModelFlowModifier' in script:
+            self.stub.check('model facts')
+            result = _response(self.stub.model_facts)
         elif 'GetRSScenarios' in script:
             result = _response(self.stub.scenarios)
         elif 'CatchmentsConfiguration' in script:
@@ -281,6 +287,7 @@ class StubVeneer:
         self.runoff_at_end = True
         self.other_routing = []           # [link, type] for routing that's not storage or straight through
         self.constituent_sources = ['Default']
+        self.model_facts = {'types': [], 'filters': []}
         self.areas = [('A', 'Forest', 4e6), ('B', 'Forest', 5e6)]
         fed = {'rainfall': [(RAIN, 'rain')], 'pet': [(RAIN, 'rain')]}
         self.runoff = [
@@ -549,9 +556,107 @@ def test_unpaired_areas_stop_the_export(stub, tmp_path):
         extract(stub, tmp_path)
 
 
-def test_more_than_one_constituent_source_stops_the_export(stub, tmp_path):
+def test_several_constituent_sources_are_exported(stub, tmp_path):
     stub.constituent_sources = ['Default', 'Other']
-    with pytest.raises(BundleError, match='constituent source'):
+    extract(stub, tmp_path)
+    assert (tmp_path/'cgmodels.csv.gz').exists()
+
+
+def test_the_models_of_two_constituent_sources_are_told_apart(stub, tmp_path):
+    stub.constituent_sources = ['Default', 'Other']
+    stub.generation[:] = [Row((c, 'Forest', 'TSS', source), 'Bare', {'c': value}) for c, source, value in (
+        ('A', 'Default', 1.0), ('A', 'Other', 2.0), ('B', 'Default', 3.0), ('B', 'Other', 4.0))]
+    extract(stub, tmp_path)
+    models = read(tmp_path, 'cgmodels')
+    assert models[models['Catchment'] == 'A'].values.tolist() == [
+        ['A', 'Forest', 'TSS', 'Default', 'Bare'], ['A', 'Forest', 'TSS', 'Other', 'Bare']]
+    values = read(tmp_path, 'cg-Bare')
+    assert len(values) == len(read(tmp_path, 'cgi-Bare')) == len(models) == 4
+    assert values[['Catchment', 'ConstituentSource', 'c']].values.tolist() == [
+        ['A', 'Default', 1.0], ['A', 'Other', 2.0], ['B', 'Default', 3.0], ['B', 'Other', 4.0]]
+
+
+# --- Constituent models, which are not a reason to stop unless a filter changes the flow
+
+# Its type, whether it is Source's own, where it is, and whether it changes the flow
+FILTER = ['RiverSystem.Example.Removal', True, 'Upper Creek / Crops / TSS', False]
+
+
+def test_a_filter_that_changes_flow_stops_the_export(stub, tmp_path):
+    stub.model_facts['filters'] = [FILTER, ['Example.Plugins.Wetland', False, 'Mill Creek / Crops / TSS', True]]
+    with pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    assert 'Example.Plugins.Wetland' in str(e.value) and 'Mill Creek / Crops / TSS' in str(e.value)
+    assert 'change the flow' in str(e.value) and 'Removal' not in str(e.value)
+    assert not list(tmp_path.iterdir())           # known before any table is written
+
+
+@pytest.mark.parametrize('own, whose', [(True, 'part of Source itself'), (False, 'from a plugin')])
+def test_the_refusal_says_whose_a_filter_that_changes_flow_is(stub, tmp_path, own, whose):
+    stub.model_facts['filters'] = [['Example.Wetland', own, place, True] for place in (
+        'Mill Creek / Crops / TSS', 'Mill Creek / Crops / TSS', 'Upper Creek / Crops / TSS')]
+    with pytest.raises(BundleError) as e:
+        extract(stub, tmp_path)
+    problem, = e.value.problems
+    assert '(Example.Wetland, %s)' % whose in problem
+    assert problem.count('Mill Creek / Crops / TSS') == problem.count('Upper Creek / Crops / TSS') == 1
+
+
+def test_other_filters_are_listed_once_by_type(stub, tmp_path):
+    stub.model_facts['filters'] = [FILTER, FILTER[:2] + ['Mill Creek / Crops / TSS', False]]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'constituent_filters': ['RiverSystem.Example.Removal']}
+
+
+def test_a_plugins_constituent_models_are_named(stub, tmp_path):
+    stub.generation.append(Row(('B', 'Forest', 'TSS', 'Default'), 'Example.Plugins.PondDecay'))
+    stub.model.types['Example.Plugins.PondDecay'] = {'inputs': [], 'parameters': []}
+    stub.model_facts['types'] = [['Example.Plugins.PondDecay', False]]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path)['plugin_constituent_models'] == ['Example.Plugins.PondDecay']
+
+
+def test_a_plugins_filter_and_in_stream_model_are_named_too(stub, tmp_path):
+    stub.transport[0].model = 'Example.Plugins.Settling'
+    stub.model.types['Example.Plugins.Settling'] = {'inputs': [], 'parameters': []}
+    # The last is on something without a table, such as a node
+    stub.model_facts['types'] = [['T', True], ['Example.Plugins.Settling', False], ['Example.Plugins.Mixing', False]]
+    stub.model_facts['filters'] = [FILTER, ['Example.Plugins.Strip', False, 'Mill Creek / Crops / TSS', False]]
+    extract(stub, tmp_path)
+    found = warnings_of(tmp_path)
+    assert sorted(found['plugin_constituent_models']) == [
+        'Example.Plugins.' + name for name in ('Mixing', 'Settling', 'Strip')]
+    assert found['constituent_filters'] == ['RiverSystem.Example.Removal', 'Example.Plugins.Strip']
+
+
+def test_a_plugins_runoff_and_routing_are_not_constituent_models(stub, tmp_path):
+    stub.model_facts['types'] = [['M', False], ['R', False], ['T', True]]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {}
+
+
+def test_model_facts_are_kept_for_the_tables(stub, tmp_path):
+    # Two types of one name, from two assemblies: Source's own only if both are
+    stub.model_facts = {'types': [['M', True], ['Twice', True], ['Twice', False], ['R', False], ['R', True]],
+                        'filters': [FILTER]}
+    extractor = BundleExtractor(stub, str(tmp_path))
+    seen = []
+    write_csv = extractor.write_csv
+    extractor.write_csv = lambda *args: (seen.append(extractor.model_facts), write_csv(*args))
+    extractor.extract_source_config()
+    assert seen[0] == {'own': {'M': True, 'Twice': False, 'R': False}, 'filters': [FILTER]}
+
+
+@pytest.mark.parametrize('what', ['time series', 'function'])
+def test_series_and_functions_on_constituent_models_are_left_out(stub, tmp_path, what):
+    stub.other_uses = [[what, 'constituent', -1, 'constituents of A / Forest / TSS', 'Load', 'Observed TSS', True]]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'constituent_attachments': ['Observed TSS']}
+
+
+def test_the_export_stops_if_source_cannot_say_what_the_filters_do(stub, tmp_path):
+    stub.fail('model facts')
+    with pytest.raises(BundleError, match='asking Source about constituent filters failed: Source said no'):
         extract(stub, tmp_path)
 
 
@@ -1264,7 +1369,7 @@ class SourceObject:
             assert kind is CompanyAttribute
             return [] if company is None else [SourceObject(Company=company)]
         return SourceObject(FullName=self.type_name, BaseType=self.base_type,
-                            GetInterfaces=lambda: [SourceObject(Name=n) for n in self.interfaces],
+                            GetInterfaces=lambda: [SourceObject(Name=n.split('.')[-1], FullName=n) for n in self.interfaces],
                             Assembly=SourceObject(GetName=lambda: SourceObject(Name=name), Location=location,
                                                   GetCustomAttributes=attributes))
 
@@ -1310,6 +1415,10 @@ SOURCE_PLUGIN_MODELS = ['RiverSystem.' + name for name in (
 )] + ['Source.Debugger.DebuggerConfigurationManager']
 
 
+class CatchmentConstituents(SourceObject):
+    type_name = 'RiverSystem.Constituents.CatchmentElementConstituentData'
+
+
 class SourceScenario:
     """One catchment, functional unit and link, and two nodes."""
 
@@ -1326,8 +1435,8 @@ class SourceScenario:
         self.plugins = [SourceObject(name) for name in SOURCE_PLUGIN_MODELS]
         self.elements = []
 
-    def owner(self, target, monkeypatch, name=None):
-        """What the script says of a use of a time series on target."""
+    def in_source(self, monkeypatch):
+        """The scenario as the scripts see it, with the types they import."""
         def module(path, **contents):
             m = types.ModuleType(path)
             m.__dict__.update(contents)
@@ -1336,17 +1445,24 @@ class SourceScenario:
         # import A.B.C as C takes C from sys.modules, or as an attribute of A.B
         gauges = module('RiverSystem.Nodes.Gauge', GaugeNodeModel=Gauge, __path__=[])
         nodes = module('RiverSystem.Nodes', Gauge=gauges, __path__=[])
-        module('RiverSystem', AbstractFlowRouting=Routing, NodeModel=NodeModel, Nodes=nodes, __path__=[])
+        constituents = module('RiverSystem.Constituents', CatchmentElementConstituentData=CatchmentConstituents, __path__=[])
+        module('RiverSystem', AbstractFlowRouting=Routing, NodeModel=NodeModel, Nodes=nodes, Constituents=constituents,
+               __path__=[])
         models = module('TIME.Models', RainfallRunoffModel=Runoff, __path__=[])
         module('TIME', Models=models, __path__=[])
         for path, value in (('RiverSystem.AbstractFlowRouting', Routing), ('RiverSystem.NodeModel', NodeModel),
+                            ('RiverSystem.Constituents.CatchmentElementConstituentData', CatchmentConstituents),
                             ('RiverSystem.Nodes.Gauge.GaugeNodeModel', Gauge), ('TIME.Models.RainfallRunoffModel', Runoff)):
             monkeypatch.setitem(sys.modules, path, value)
 
         network = SourceObject(
             Nodes=self.nodes, Links=[self.link], Catchments=[self.catchment],
             FunctionManager=SourceObject(Variables=[]), ConstituentsManagement=SourceObject(Elements=self.elements))
-        variables = {'scenario': SourceObject('RiverSystem.RiverSystemScenario', Network=network, AllPluginDataModels=self.plugins)}
+        return SourceObject('RiverSystem.RiverSystemScenario', Network=network, AllPluginDataModels=self.plugins)
+
+    def owner(self, target, monkeypatch, name=None):
+        """What the script says of a use of a time series on target."""
+        variables = {'scenario': self.in_source(monkeypatch)}
         exec(veneer.bundle_scripts.OWNERS_SCRIPT, variables)
         return variables['find_owner'](SourceObject(Name=name, ReflectedItem=SourceObject(TargetObject=target)))
 
@@ -1501,15 +1617,92 @@ def test_a_groundwater_model_of_source_itself_does_not_hide_leftovers(scenario, 
     assert scenario.owner(Runoff(), monkeypatch)[0] == 'replaced'
 
 
+def _constituent_element(generation=None, filter_model=None, name='A'):
+    """What a catchment has for constituents: one functional unit with one constituent and source."""
+    source = SourceObject(GenerationModel=generation, FilterModel=filter_model)
+    models = SourceObject(ConstituentSources=[source], Constituent=SourceObject(Name='TSS'))
+    return CatchmentConstituents(DisplayName=name, FunctionalUnitData=[
+        SourceObject(ConstituentModels=[models], DisplayName='Forest')])
+
+
+def _in_stream_element(model=None, played=(), name='link 1'):
+    tss = SourceObject(Name='TSS')
+    for value in played:
+        value.Constituent = tss
+    return SourceObject('RiverSystem.Constituents.LinkElementConstituentData', DisplayName=name, Data=SourceObject(
+        ProcessingModels=[SourceObject(Model=model, Constituent=tss)], ConstituentPlayedValues=list(played)))
+
+
 def test_a_runoff_model_a_generation_model_uses_is_not_called_replaced(scenario, monkeypatch):
     runoff = Runoff()
-    generation = SourceObject(GenerationModel=SourceObject(RainfallRunoffModel=runoff))
-    models = SourceObject(ConstituentSources=[generation], Constituent=SourceObject(Name='TSS'))
-    unit = SourceObject(ConstituentModels=[models], DisplayName='Forest')
-    scenario.elements = [SourceObject(DisplayName='A', FunctionalUnitData=[unit])]
+    generation = SourceObject('RiverSystem.Example.Generation', RainfallRunoffModel=runoff)
+    scenario.elements = [_constituent_element(generation)]
     assert scenario.owner(runoff, monkeypatch)[0] == 'other'
-    generation.GenerationModel.RainfallRunoffModel = scenario.unit.rainfallRunoffModel
-    assert scenario.owner(scenario.unit.rainfallRunoffModel, monkeypatch)[0] == 'runoff'
+    generation.RainfallRunoffModel = scenario.unit.rainfallRunoffModel
+    assert scenario.owner(scenario.unit.rainfallRunoffModel, monkeypatch) == ['runoff', 0, 'A / Forest']
+
+
+def test_constituent_models_are_told_apart_from_the_rest(scenario, monkeypatch):
+    generation = SourceObject('RiverSystem.Example.Generation', RainfallRunoffModel=scenario.unit.rainfallRunoffModel)
+    removal = SourceObject('RiverSystem.Example.Removal')
+    decay, played = SourceObject('RiverSystem.Example.Decay'), SourceObject('RiverSystem.Example.Played')
+    scenario.elements = [_constituent_element(generation, removal), _in_stream_element(decay, [played])]
+    for target in (generation, removal):
+        assert scenario.owner(target, monkeypatch) == ['constituent', -1, 'constituents of A / Forest / TSS']
+    for target in (decay, played):
+        assert scenario.owner(target, monkeypatch) == ['constituent', -1, 'constituents of link 1 / TSS']
+
+
+# --- What the export asks of every model
+
+FLOW_MODIFIER = 'RiverSystem.Catchments.Models.IConstituentFilterModelFlowModifier'
+
+
+def _model_facts(scenario, monkeypatch):
+    variables = {'scenario': scenario.in_source(monkeypatch)}
+    exec(veneer.bundle_scripts.MODEL_FACTS_SCRIPT, variables)
+    return variables['result']
+
+
+def test_the_types_of_all_models_are_given_with_whose_they_are(scenario, monkeypatch):
+    scenario.link.FlowRouting = Routing('Example.Plugins.SlowReachRouting')
+    scenario.elements = [
+        _constituent_element(SourceObject('Example.Plugins.PondDecay'), SourceObject('RiverSystem.Example.Removal')),
+        _constituent_element(name='B'), _in_stream_element(SourceObject('Example.Plugins.Settling')),
+        _in_stream_element(), _in_stream_element(SourceObject('Example.Plugins.Settling'), name='link 2')]
+    facts = _model_facts(scenario, monkeypatch)
+    assert sorted(facts['types']) == [
+        ['Example.Plugins.PondDecay', False], ['Example.Plugins.Settling', False],
+        ['Example.Plugins.SlowReachRouting', False], ['RiverSystem.Example.Removal', True],
+        ['TIME.Models.RainfallRunoff.SimHyd.SimHydCs', True]]
+    assert facts['filters'] == [['RiverSystem.Example.Removal', True, 'A / Forest / TSS', False]]
+
+
+def test_elements_without_models_have_no_facts(scenario, monkeypatch):
+    scenario.link.FlowRouting = scenario.unit.rainfallRunoffModel = None
+    assert _model_facts(scenario, monkeypatch) == {'types': [], 'filters': []}
+
+
+@pytest.mark.parametrize('interfaces, changes', [
+    ((), False), (('Example.IOther', FLOW_MODIFIER), True),
+    (('Example.IConstituentFilterModelFlowModifier',), False)])
+def test_a_filter_that_changes_flow_is_found_by_its_interface(scenario, monkeypatch, interfaces, changes):
+    wetland = SourceObject('Example.Plugins.Wetland', interfaces=interfaces)
+    scenario.elements = [_constituent_element(filter_model=wetland, name='Mill Creek')]
+    assert _model_facts(scenario, monkeypatch)['filters'] == [
+        ['Example.Plugins.Wetland', False, 'Mill Creek / Forest / TSS', changes]]
+
+
+@pytest.mark.parametrize('missing', ['FilterModel', 'ConstituentSources', 'ConstituentModels', 'FunctionalUnitData'])
+def test_filters_are_never_passed_over_if_source_names_them_differently(scenario, monkeypatch, missing):
+    element = _constituent_element()
+    unit, = element.FunctionalUnitData
+    models, = unit.ConstituentModels
+    holder = next(x for x in (element, unit, models, models.ConstituentSources[0]) if missing in vars(x))
+    delattr(holder, missing)
+    scenario.elements = [element]
+    with pytest.raises(AttributeError, match=missing):
+        _model_facts(scenario, monkeypatch)
 
 
 # --- What Source changes when a run starts

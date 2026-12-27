@@ -67,9 +67,9 @@ def element_plugin_models():
 
 # Defines find_owner(object): [kind, position among the functional units or links, name].
 #
-# The kind is runoff, routing or link for the objects the exported tables cover, and gauge for
-# a gauge's model (positioned among the nodes). It is other for everything else, whose elements
-# are looked up only to name them.
+# The kind is runoff, routing or link for the objects the exported tables cover, gauge for a gauge's
+# model (positioned among the nodes), and constituent for a constituent's models and played values. It
+# is other for everything else, whose elements are looked up only to name them.
 #
 # Replacing a model can leave its time series and functions recorded in Source. The kind is
 # replaced for a runoff or link routing model that nothing in the scenario has any more. That can
@@ -118,9 +118,12 @@ def check_routing(model, check=check):
     check(model, 'RiverSystem.Flow.StorageRouting', 'RiverSystem.Flow.StraightThroughRouting',
           'RiverSystem.Flow.LaggedFlowRoutingWrapper')
 
-def other(target, name):
+def other(target, name, kind='other'):
     if target is not None:
-        owners[target] = ['other', -1, name]
+        owners[target] = [kind, -1, name]
+
+def constituent(target, name):
+    other(target, name, 'constituent')
 
 def each(target, name):
     return getattr(target, name, None) or []
@@ -130,14 +133,15 @@ for element in network.ConstituentsManagement.Elements:
     name = 'constituents of %s' % element.DisplayName
     data = getattr(element, 'Data', None)
     for model in each(data, 'ProcessingModels'):
-        other(model.Model, name + ' / ' + model.Constituent.Name)
+        constituent(model.Model, name + ' / ' + model.Constituent.Name)
     for played in each(data, 'ConstituentPlayedValues'):
-        other(played, name + ' / ' + played.Constituent.Name)
+        constituent(played, name + ' / ' + played.Constituent.Name)
     for unit in each(element, 'FunctionalUnitData'):
         for model in each(unit, 'ConstituentModels'):
             for source in each(model, 'ConstituentSources'):
                 use = name + ' / ' + unit.DisplayName + ' / ' + model.Constituent.Name
-                other(source.GenerationModel, use)
+                constituent(source.GenerationModel, use)
+                constituent(source.FilterModel, use)
                 # Normally the functional unit's, which is recorded as such below
                 other(getattr(source.GenerationModel, 'RainfallRunoffModel', None), use)
 for variable in network.FunctionManager.Variables:
@@ -217,6 +221,54 @@ def path_of(group):
         names.insert(0, folder.Name)
         folder = folder.Parent
     return '/'.join(names)
+'''
+
+# Says what the tables don't of the runoff, routing and constituent models, as
+#   types: [[type, whether it is Source's own], ...], each once
+#   filters: [[type, whether it is Source's own, place, whether it changes the flow], ...], for each
+#     constituent filter
+#
+# A filter changes the flow if it has the interface that Source uses for that, named here as in 6.10.
+# None of Source's own had it.
+#
+# An export promises that the filters were looked at. So nothing on the way to them may be passed over
+# if it is missing, as it would be in a version of Source with other names: that must raise an error.
+MODEL_FACTS_SCRIPT = PLUGIN_MODELS_SCRIPT + '''
+import RiverSystem.Constituents.CatchmentElementConstituentData as CatchmentElementConstituentData
+flow_modifier = 'RiverSystem.Catchments.Models.IConstituentFilterModelFlowModifier'
+types = []
+filters = []
+looked_at = {}
+
+def look_at(model):
+    kind = model.GetType()
+    if kind not in looked_at:
+        looked_at[kind] = [kind.FullName, is_sources_own(model)]
+        if looked_at[kind] not in types:
+            types.append(looked_at[kind])
+    return looked_at[kind]
+
+network = scenario.Network
+models = [fu.rainfallRunoffModel for c in network.Catchments for fu in c.FunctionalUnits]
+models += [link.FlowRouting for link in network.Links]
+for element in network.ConstituentsManagement.Elements:
+    in_stream = getattr(getattr(element, 'Data', None), 'ProcessingModels', None) or []
+    models += [processing.Model for processing in in_stream]
+    if not isinstance(element, CatchmentElementConstituentData):
+        continue
+    for unit in element.FunctionalUnitData:
+        for constituent in unit.ConstituentModels:
+            for source in constituent.ConstituentSources:
+                models.append(source.GenerationModel)
+                if source.FilterModel is None:
+                    continue
+                changes_flow = flow_modifier in [i.FullName for i in source.FilterModel.GetType().GetInterfaces()]
+                place = ' / '.join([element.DisplayName, unit.DisplayName, constituent.Constituent.Name])
+                filters.append(look_at(source.FilterModel) + [place, changes_flow])
+for model in models:
+    if model is not None:
+        look_at(model)
+result = {'types': types, 'filters': filters}
 '''
 
 # Lists every use of a time series or function in the scenario, as

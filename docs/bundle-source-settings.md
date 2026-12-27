@@ -6,7 +6,7 @@
 
 **What it covers.** Confluence and gauge nodes; links with storage, straight through or lag routing; catchments and functional units; the runoff models SimHyd, GR4J, Sacramento, AWBM, SURM and observed runoff; and the scenario options and input data a run reads. For other types of node the export gives the type, but not all the settings.
 
-Saved properties that aren't listed are exported as they are, are part of a setting below, or are only identifiers, display, log and result file settings, constituents or orders.
+Saved properties that aren't listed are exported as they are, are part of a setting below, or are only identifiers, display, log and result file settings, or settings of constituents or orders.
 
 "Refused" means the export stops and names the element. `UNSTATED_SCRIPT` and `START_CHANGES_SCRIPT` in `veneer/bundle_scripts.py` find most of these.
 
@@ -62,6 +62,15 @@ A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.p
 | Functional unit: `FunctionalUnitDamCharacteristic` | no effect | a run doesn't read it |
 | AWBM: `_A1`, `_A2` | exported | the third area is worked out from them |
 | SURM: `fieldCapacityFraction` | exported | limited when it is set, not in a run |
+
+## Constituents
+
+| Property | Decision | Reason |
+|---|---|---|
+| `FilterModel` | refused if its type has the interface `IConstituentFilterModelFlowModifier`; otherwise a warning with the type | that interface changes quick and slow flow. None of Source's own filters has it. The warning includes `PassThroughFilter`, which Source starts with and which does nothing. `MODEL_FACTS_SCRIPT` looks at every filter, and the export stops if it can't. **Check that a new version still has the interface under this name** |
+| `GenerationModel`, `ProcessingModels` | exported, for generation and for in-stream models on links; a warning too for a plugin's | no effect on flow, but what a plugin's does isn't known |
+| Series and functions on these models, or on `ConstituentPlayedValues` | left out with a warning | no effect on flow |
+| `ConstituentSources` | exported, however many there are | the table of generation models has a row for each |
 
 ## Scenario
 

@@ -40,8 +40,8 @@ import requests
 
 import veneer
 from veneer.bundle_scripts import (
-    GAUGES_SCRIPT, OWNERS_SCRIPT, RELOAD_SCRIPT, RUNOFF_ENTRY_SCRIPT, SCENARIOS_SCRIPT, START_CHANGES_SCRIPT,
-    STOP_SAVING_SCRIPT, UNSTATED_SCRIPT, USED_ITEMS_SCRIPT, USES_SCRIPT)
+    GAUGES_SCRIPT, MODEL_FACTS_SCRIPT, OWNERS_SCRIPT, RELOAD_SCRIPT, RUNOFF_ENTRY_SCRIPT, SCENARIOS_SCRIPT,
+    START_CHANGES_SCRIPT, STOP_SAVING_SCRIPT, UNSTATED_SCRIPT, USED_ITEMS_SCRIPT, USES_SCRIPT)
 from veneer.extract_config import SourceExtractor
 from veneer.general import _veneer_url_safe_id_string, parse_veneer_date
 from veneer.source_install import NotAProject, _file_version, read_project
@@ -93,6 +93,11 @@ WARNINGS = {
     'plugin_types_on_elements': 'These are the plugin models on links and catchments.',
     'plugin_inputs': 'These time series or functions are used by a plugin model that the export doesn\'t recognise. They '
                      'are not exported.',
+    'constituent_filters': 'The project has constituent filter models of these types. None is of the kind that Source lets '
+                           'change the flow. Their settings are not exported.',
+    'plugin_constituent_models': 'These types of constituent model are from a plugin. The export can\'t tell whether they '
+                                 'change the flow, so the flows may differ from Source.',
+    'constituent_attachments': 'These time series or functions are used by constituent models. They are not exported.',
     'possible_leftovers': 'These time series or functions are on models that aren\'t in the network. They are probably '
                           'left over from models that have been replaced, but a plugin model that the export doesn\'t '
                           'recognise might use them. They are not exported.',
@@ -228,6 +233,7 @@ class BundleExtractor(SourceExtractor):
         self.current_dest = self.dest
         self._ensure()
         self.warnings = []
+        self.model_types = {}
 
         self.progress('Getting the network')
         self.network = _query('network', self.v.retrieve_json, '/network')
@@ -238,6 +244,7 @@ class BundleExtractor(SourceExtractor):
         self.input_set = self._current_input_set()
         self._check_start_changes()
         self._check_unstated()
+        self._get_model_facts()
         self._find_used_items()
 
         self._extract_run_configuration()
@@ -245,6 +252,7 @@ class BundleExtractor(SourceExtractor):
         runoff = self._extract_runoff_configuration()
         self._extract_generation_configuration()
         links = self._extract_routing_configuration()
+        self._warn_of_constituent_models()
         self._check_uses({'runoff': runoff, 'routing': links, 'link': links})
         # Only now are the exported series known. The tables above hold their names, not their values
         paths = set(runoff['time series'].values())
@@ -378,6 +386,48 @@ class BundleExtractor(SourceExtractor):
                 'The project has settings that the export can\'t include, and that change the flow in a run or prevent one',
                 problems=['%s: %s' % (UNSTATED[kind], ', '.join(names)) for kind, names in found.items()],
                 advice='If the model can do without them, change them in Source and save the project under a new name')
+
+    def _get_model_facts(self):
+        '''
+        Ask Source what the tables don't say of the models, and refuse a project with a constituent
+        filter that changes the flow. Sets model_facts, to a dict of
+          own: type of model -> whether it is part of Source itself, not of a plugin
+          filters: [type, whether it is Source's own, place, whether it changes the flow] of each filter
+        '''
+        model = self.v.model
+        response = _query('asking Source about constituent filters', model._safe_run,
+                          model._init_script() + MODEL_FACTS_SCRIPT)['Response']
+        facts = model.simplify_response(response)
+        own = {}
+        for model_type, is_own in facts['types']:
+            # Two assemblies can each have a type of one name
+            own[model_type] = is_own and own.get(model_type, True)
+        self.model_facts = {'own': own, 'filters': facts['filters']}
+
+        places = {}
+        for model_type, is_own, place, changes_flow in facts['filters']:
+            if changes_flow:
+                places.setdefault((model_type, is_own), []).append(place)
+        if places:
+            raise BundleError(
+                'The project has constituent filters that can change the flow, which the export can\'t include',
+                problems=['a filter (%s, %s) on %s' % (
+                    model_type, 'part of Source itself' if is_own else 'from a plugin', ', '.join(_without_repeats(names)))
+                    for (model_type, is_own), names in places.items()],
+                advice='If the model can do without them, remove them in Source and save the project under a new name')
+
+    def _warn_of_constituent_models(self):
+        '''Name the types of filter, and of plugins' constituent models. Call once the tables are written.'''
+        flow_models = self.model_types['catchment.runoff'] + self.model_types['link.routing']
+        filters = self.model_facts['filters']
+        for code, types in (
+                ('constituent_filters', [f[0] for f in filters]),
+                ('plugin_constituent_models',
+                 [m for m, is_own in self.model_facts['own'].items() if not is_own and m not in flow_models]
+                 + [f[0] for f in filters if not f[1]])):
+            if types:
+                self._add_warning(code, types)
+                logger.warning('%s They are: %s', WARNINGS[code], ', '.join(_without_repeats(types)))
 
     def _sources_of(self, paths):
         '''The positions of the data sources of the series at these paths.'''
@@ -519,7 +569,7 @@ class BundleExtractor(SourceExtractor):
 
         passive_gauges, problems = self._check_gauges()
         covered = {}
-        left_out = {'replaced': {}, 'unsure': {}, 'plugin': {}}
+        left_out = {'replaced': {}, 'unsure': {}, 'plugin': {}, 'constituent': {}}
         observed = []
         for what, kind, position, element, prop, name, is_used, identifier in model.simplify_response(response):
             if kind in exported:
@@ -543,7 +593,8 @@ class BundleExtractor(SourceExtractor):
                 ('replaced', 'leftovers', 'left over from models that have been replaced'),
                 ('unsure', 'possible_leftovers', 'on models that aren\'t in the network, though a plugin model that the '
                                                  'export doesn\'t recognise might use them'),
-                ('plugin', 'plugin_inputs', 'by a plugin model that the export doesn\'t recognise')):
+                ('plugin', 'plugin_inputs', 'by a plugin model that the export doesn\'t recognise'),
+                ('constituent', 'constituent_attachments', 'by constituent models')):
             for (what, name, _), uses in left_out[kind].items():
                 logger.warning('%d use%s of %s %s %s; not exported (%s%s)',
                                len(uses), '' if len(uses) == 1 else 's', what, name, where, ', '.join(uses[:3]),
@@ -576,10 +627,6 @@ class BundleExtractor(SourceExtractor):
         catchments = self.v.model.catchment
         fus = _query('get_functional_unit_types', catchments.get_functional_unit_types)
         constituents = _query('get_constituents', self.v.model.get_constituents)
-        sources = _query('get_constituent_sources', self.v.model.get_constituent_sources)
-        if len(sources) != 1:
-            raise BundleError('Expected one constituent source, but the project has %d: %s' % (
-                len(sources), ', '.join(sources)))
 
         self.write_json('constituents', constituents)
         self.write_json('fus', _without_repeats(fus))
@@ -663,7 +710,7 @@ class BundleExtractor(SourceExtractor):
         self.write_csv(model_fn, pd.DataFrame(
             [n + (m,) for n, m in zip(names, models)], columns=ids + ['model']))
 
-        types = _without_repeats(m for m in models if m is not None)
+        types = self.model_types[path] = _without_repeats(m for m in models if m is not None)
         find = self.v.model
         # Sorted because their order can change from run to run
         inputs = {m: sorted(_query('find_inputs', find.find_inputs, m)) for m in types}
