@@ -47,7 +47,7 @@ A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.p
 |---|---|---|
 | Inputs and parameters | exported | what the plugin does with them isn't known |
 | One that holds a file path or a user name | the value is replaced by `(left out: private)`, with a warning | plugins often have settings for files. On a model of Source's own, or on the link itself, it stops the export |
-| All those of a type whose name a file can't have | left out, with a warning that names the type | each type has files named after it. Such a type of Source's own is refused |
+| All those of a type with a name that can't be used | left out, with a warning that names the type | each type has files named after it, and Source is asked about it by name, which it can't answer for a nested type (`Outer+Inner`) or a generic one. Such a type of Source's own stops the export |
 | A series or function on anything else of the model | left out, with a warning | only inputs and parameters are in the tables. On a model of Source's own, or on the link itself, it is refused |
 
 The first three are the same for a plugin's constituent models.
@@ -107,5 +107,5 @@ The first three are the same for a plugin's constituent models.
 
 | Property | Decision | Reason |
 |---|---|---|
-| `AggregationMethod` | refused if a series on a runoff model, link or routing has a shorter time step than the run, or one that can't be compared with it | Source aggregates a shorter one, or won't run the project if no method is set. On an ordinary gauge, or left over from a replaced model, it has no effect on flow, but Source still won't run the project if no method is set |
+| `AggregationMethod` | refused if a series on a runoff model, link or routing has a shorter time step than the run, or one that can't be compared with it | Source aggregates a shorter one, or won't run the project if no method is set. On an ordinary gauge, or left over from a replaced model, it has no effect on flow. On a plugin's model, one that isn't exported gives a warning only. Source still won't run the project if no method is set |
 | `ReloadOnRun` | reloaded first with `--project`; refused with `--port` | a run reads the file again |

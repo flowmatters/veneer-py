@@ -570,9 +570,13 @@ for m in unknown_plugin_models():
 #   a run looks for one catchment for each link, and takes the first
 #   a series is aggregated only if its time step is shorter than the run's, and without a method for it
 #     Source won't run. Series on nothing the tables cover, eg a gauge's observed flow or a model that
-#     has been replaced, are left to _check_uses
+#     has been replaced, are left to _check_uses. So are those on a plugin's runoff or routing model that
+#     aren't exported: on anything but an input, or on a model without tables
+#
+# It takes the name of the input set, and [[type, whether it has tables], ...] of the plugins' models.
 UNSTATED_SCRIPT = STORAGE_ROUTING_SCRIPT + '''
 import TIME.DataTypes.TimeTools as TimeTools
+from TIME.Core.Metadata import InputAttribute
 network = scenario.Network
 step = scenario.CurrentConfiguration.TimeStep
 result = []
@@ -651,12 +655,26 @@ for c in network.Catchments:
         result.append(['shared link', '%%s (%%s)' %% (c.DisplayName, c.DownstreamLink.DisplayName)])
     taken.append(c.DownstreamLink)
 
+plugins = %s
+has_tables = dict((name, tables) for name, tables in plugins)
+
+def reaches_tables(usage):
+    if usage.ReflectedItem is None or usage.ReflectedItem.TargetObject is None:
+        return False
+    target = usage.ReflectedItem.TargetObject
+    if target not in tabled:
+        return False
+    kind = target.GetType()
+    if kind.FullName not in has_tables:
+        return True
+    members = [] if usage.ReflectedItem.Member is None else kind.GetMember(usage.ReflectedItem.Member.Name)
+    return has_tables[kind.FullName] and len(members) > 0 and members[0].IsDefined(InputAttribute, True)
+
 for group in network.DataManager.DataGroups:
     item = group.GetInputSetItem(input_set)
     data = [] if item is None else list(item.DataSource.Data)
     for detail in group.DataDetails:
-        if not any(usage.ReflectedItem is not None and usage.ReflectedItem.TargetObject is not None
-                   and usage.ReflectedItem.TargetObject in tabled for usage in detail.Usages):
+        if not any(reaches_tables(usage) for usage in detail.Usages):
             continue
         name = group.Name + ' / ' + detail.Name
         try:

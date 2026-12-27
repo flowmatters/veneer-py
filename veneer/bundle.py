@@ -112,8 +112,8 @@ WARNINGS = {
     'in_stream_models_unread': 'The in-stream constituent models in these kinds of data can\'t be read in this version of '
                                'Source. The export can\'t tell whether any is from a plugin that changes the flow, so the '
                                'flows may differ from Source.',
-    'settings_not_exported': 'These types of model are from a plugin, and have names that a file can\'t have. None of '
-                             'their settings are exported.',
+    'settings_not_exported': 'These types of model are from a plugin, and have names that the export can\'t use. None '
+                             'of their settings are exported.',
     'private_settings': 'These types of model are from a plugin, and have settings that hold a file path or a user name. '
                         'Those values are not exported. "(left out: private)" stands in their place.',
     'unlisted_settings': 'These time series or functions are used by a plugin\'s runoff or routing models, on settings '
@@ -141,6 +141,8 @@ WARNINGS = {
 # The names of types that can be part of a file's name. Whatever reads the export must know the same
 # ones, as it expects tables for these
 _FILE_NAME = re.compile('[A-Za-z0-9_.+-]{1,150}')
+# Those that a script can import, to ask about the type. One nested in another, Outer+Inner, isn't
+_IMPORTABLE_NAME = re.compile('[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*')
 
 # What stands in the tables for a value of a plugin's setting that is a file path or holds a user name
 PRIVATE_VALUE = '(left out: private)'
@@ -283,8 +285,8 @@ class BundleExtractor(SourceExtractor):
         self.data_sources = _query('data_sources', self.v.data_sources)
         self.input_set = self._current_input_set()
         self._check_start_changes()
-        self._check_unstated()
         self._get_model_facts()
+        self._check_unstated()
         self._find_used_items()
 
         self._extract_run_configuration()
@@ -329,8 +331,8 @@ class BundleExtractor(SourceExtractor):
             self._empty_warning(self.warnings[-1])
 
     def _cannot_list_types(self):
-        return BundleError('The project has types of plugin model with names that a file can\'t have. They must be listed '
-                           'in full in the export, but there are too many of them, or their names are too long')
+        return BundleError('The project has types of plugin model with names that the export can\'t use. They must be '
+                           'listed in full, but there are too many of them, or their names are too long')
 
     def _empty_warning(self, warning):
         '''Leave out the names, and say how many there are.'''
@@ -456,7 +458,10 @@ class BundleExtractor(SourceExtractor):
     def _check_unstated(self):
         '''Refuse a project with settings that change the flow in a run and that no table states.'''
         model = self.v.model
-        script = model._init_script() + UNSTATED_SCRIPT % _unicode_literal(self.input_set)
+        script = model._init_script() + UNSTATED_SCRIPT % (
+            _unicode_literal(self.input_set), '[%s]' % ', '.join(
+                '[%s, %s]' % (_unicode_literal(m), self._has_tables(m))
+                for m in self.model_facts['own'] if self._is_plugins(m)))
         response = _query('settings that change the flow', model._safe_run, script)['Response']
         found = {}
         for kind, name in model.simplify_response(response) or []:
@@ -525,6 +530,14 @@ class BundleExtractor(SourceExtractor):
     def _is_plugins(self, model_type):
         '''Whether a type of model is a plugin's. Not if Source didn't say, so that it is treated as Source's own.'''
         return self.model_facts['own'].get(model_type) is False
+
+    def _has_tables(self, model_type):
+        '''
+        Whether the export has tables of the settings of models of this type. Its name must fit in a
+        file's name, and for a plugin's be one that Source can be asked about.
+        '''
+        return bool(_FILE_NAME.fullmatch(model_type)) and (
+            not self._is_plugins(model_type) or bool(_IMPORTABLE_NAME.fullmatch(model_type)))
 
     def _warn_of_settings(self):
         '''Name the plugins' models whose settings were left out. Call once the tables are written.'''
@@ -720,8 +733,11 @@ class BundleExtractor(SourceExtractor):
                     logger.warning('%s of %s: %s %s is on a setting of a plugin\'s model that the export doesn\'t '
                                    'include; not exported', prop, element, what, names)
                     continue
-                problem = '%s %s is on a property not listed as an input%s of its model' % (
-                    what, names, ' or parameter' if what == 'function' else '')
+                if kind == 'link' and position in exported[kind]['plugins']:
+                    problem = '%s %s is on the link itself, which the export can\'t include with its routing' % (what, names)
+                else:
+                    problem = '%s %s is on a property not listed as an input%s of its model' % (
+                        what, names, ' or parameter' if what == 'function' else '')
             elif len(uses) > 1:
                 problem = 'several %s apply: %s' % ('functions' if what == 'function' else what, names)
             elif not uses[0][1]:
@@ -815,7 +831,7 @@ class BundleExtractor(SourceExtractor):
 
         as_run: a function that gives a table of parameters the values that the start of a run would.
 
-        A plugin's model whose type can't be part of a file's name gets no tables but the first. One of
+        A plugin's model whose type has a name that can't be used gets no tables but the first. One of
         Source's own is refused.
 
         With attachments, returns the paths in the time series tables and the names in the function
@@ -836,7 +852,7 @@ class BundleExtractor(SourceExtractor):
             [n + (m,) for n, m in zip(names, models)], columns=ids + ['model']))
 
         types = self.model_types[path] = _without_repeats(m for m in models if m is not None)
-        left_out = [m for m in types if not _FILE_NAME.fullmatch(m)]
+        left_out = [m for m in types if not self._has_tables(m)]
         own = [m for m in left_out if not self._is_plugins(m)]
         if own:
             raise BundleError('%s: the export can\'t include the settings of models with these names: %s' % (

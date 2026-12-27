@@ -58,8 +58,8 @@ def _safe(name):
 
 # Methods that scripts call only to look something up
 LOOKUPS = {'add', 'append', 'endswith', 'insert', 'join', 'lower', 'replace', 'rsplit', 'splitlines', 'startswith', 'strip',
-           'Exists', 'GetCustomAttributes', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetName', 'GetRSScenarios',
-           'GetTimeSpan', 'GetType', 'GetUsedTimeSeries', 'GetValue', 'SmallerTimeStep'}
+           'Exists', 'GetCustomAttributes', 'GetField', 'GetInputSetItem', 'GetInstructions', 'GetInterfaces', 'GetMember', 'GetName', 'GetRSScenarios',
+           'GetTimeSpan', 'GetType', 'GetUsedTimeSeries', 'GetValue', 'IsDefined', 'SmallerTimeStep'}
 
 
 def _changes_the_project(script):
@@ -747,7 +747,9 @@ def test_private_names_still_stop_the_export_for_a_plugin(stub, tmp_path, what):
 
 
 @pytest.mark.parametrize('name', ['Example.Plugins.Wet<Plain>', 'Example.Plugins.Wet|Plain', 'Example.Plugins.Wet`1[[A, B]]',
-                                  'Example.Plugins.Wet\u00e9', 'Example.Plugins.Wet' + 'x' * 132])
+                                  'Example.Plugins.Wet\u00e9', 'Example.Plugins.Wet' + 'x' * 132,
+                                  # A file can, but a script can't import them
+                                  'Example.Plugins.Outer+Wet', 'Example.Plugins-2.Wet', 'Example.2.Wet'])
 def test_a_type_name_a_file_cannot_hold(stub, tmp_path, name):
     # It has an input of Source's own model, so Source answers for it too when asked about that
     _use_plugin(stub, name, inputs=['pet'], parameters=['k', 'Depth'], k=9.0)
@@ -784,8 +786,17 @@ def test_sources_own_type_name_that_a_file_cannot_hold_stops_the_export(stub, tm
         extract(stub, tmp_path)
 
 
-def test_constituent_and_routing_types_a_file_cannot_hold(stub, tmp_path):
-    names = ['Example.Plugins.%s<A>' % n for n in ('Pond', 'Slow', 'Settling')]
+@pytest.mark.parametrize('name', ['Source.Outer+Wet', 'Source.Wet-2'])
+def test_sources_own_type_that_cannot_be_asked_about_stops_the_export(stub, tmp_path, name):
+    _use_plugin(stub, name)
+    stub.model_facts['types'] = [[name, True]]
+    with pytest.raises(BundleError, match='find_inputs failed'):
+        extract(stub, tmp_path)
+
+
+@pytest.mark.parametrize('form', ['Example.Plugins.%s<A>', 'Example.Plugins.Outer+%s', 'Example.Plugins-2.%s'])
+def test_constituent_and_routing_types_whose_names_cannot_be_used(stub, tmp_path, form):
+    names = [form % n for n in ('Pond', 'Slow', 'Settling')]
     for row, name in zip((stub.generation[0], stub.links[0], stub.transport[0]), names):
         row.model = name
         stub.model.types[name] = {'inputs': [], 'parameters': []}
@@ -793,7 +804,7 @@ def test_constituent_and_routing_types_a_file_cannot_hold(stub, tmp_path):
     extract(stub, tmp_path)
     found = warnings_of(tmp_path)
     assert sorted(found['settings_not_exported']) == sorted(names)
-    assert not [p for p in tmp_path.iterdir() if '<' in p.name]
+    assert not [p for p in tmp_path.iterdir() if any(n in p.name for n in ('Pond', 'Slow', 'Settling'))]
 
 
 @pytest.mark.parametrize('what', ['time series', 'function'])
@@ -827,8 +838,9 @@ def test_a_listed_input_that_source_gives_no_series_for_still_stops_the_export(s
 def test_a_series_on_a_link_with_a_plugins_routing_still_stops_the_export(stub, tmp_path):
     stub.model_facts['types'] = [['R', False]]
     stub.other_uses = [['time series', 'link', 0, 'link 1', 'Flux', 'Seepage', True]]
-    with pytest.raises(BundleError, match='Flux of link 1'):
+    with pytest.raises(BundleError, match='Flux of link 1: time series Seepage is on the link itself, which') as e:
         extract(stub, tmp_path)
+    assert 'its model' not in str(e.value)
     stub.other_uses[0][1] = 'routing'                     # the plugin's model itself
     extract(stub, tmp_path)
     assert warnings_of(tmp_path) == {'unlisted_settings': ['Seepage']}
@@ -2650,7 +2662,7 @@ KINDS = {
 
 
 def test_the_script_the_messages_and_the_readme_cover_the_same_kinds_of_setting():
-    script = ast.parse(veneer.bundle_scripts.UNSTATED_SCRIPT % repr('Dry'))
+    script = ast.parse(veneer.bundle_scripts.UNSTATED_SCRIPT % (repr('Dry'), '[]'))
     reported = [call.args[0].elts[0] for call in ast.walk(script)
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'append'
                 and ast.dump(call.func.value) == ast.dump(ast.parse('result', mode='eval').body)]
@@ -2690,13 +2702,22 @@ class Series(SourceObject):
     pass
 
 
-def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=()):
+class InputAttribute:
+    '''Stands for the attribute that marks an input of a model.'''
+
+
+def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=(), plugins='[]'):
     """
     What the script finds, in a run with a daily time step.
 
     data: (name, seconds of its time step, how it is aggregated, the objects it is used on)
     uses: (object, property) for the functions
+    plugins: [[type of a plugin's model, whether it has tables], ...], as written in a script
     """
+    metadata = types.ModuleType('TIME.Core.Metadata')
+    metadata.InputAttribute = InputAttribute
+    monkeypatch.setitem(sys.modules, 'TIME.Core', types.ModuleType('TIME.Core'))
+    monkeypatch.setitem(sys.modules, metadata.__name__, metadata)
     tools = types.ModuleType('TIME.DataTypes.TimeTools')
 
     def smaller(a, b):
@@ -2729,7 +2750,7 @@ def _unstated(monkeypatch, links=(), nodes=(), catchments=(), data=(), uses=()):
         FunctionManager=SourceObject(Functions=[SourceObject(Usages=[usage(*u) for u in uses])]))
     variables = {'scenario': SourceObject(
         Network=network, CurrentConfiguration=SourceObject(TimeStep=Step(seconds=86400)))}
-    exec(veneer.bundle_scripts.UNSTATED_SCRIPT % repr('Dry'), variables)
+    exec(veneer.bundle_scripts.UNSTATED_SCRIPT % (repr('Dry'), plugins), variables)
     return variables['result']
 
 
@@ -2739,7 +2760,7 @@ def _settings(name, routing=None, losses=(), curves=(), **values):
                 FlowRouting=routing or _storage_routing(), FlowVsLossGainTable=[SourceObject(LossGain=x) for x in losses],
                 RatingCurveLibrary=SourceObject(Curves=[
                     SourceObject(Points=[SourceObject(DeadStorage=d, Width=w) for d, w in c]) for c in curves]))
-    return SourceObject(**dict(link, **values))
+    return SourceObject('RiverSystem.Link', **dict(link, **values))
 
 
 def _storage_routing(**values):
@@ -2818,7 +2839,7 @@ def test_units_and_catchments_that_a_run_leaves_out_are_found(monkeypatch):
 
 
 def test_shorter_series_that_reach_the_tables_are_found(monkeypatch):
-    runoff, link = SourceObject(), _settings('link 1')
+    runoff, link = Runoff(), _settings('link 1')
     unit = SourceObject(IsActive=True, areaInSquareMeters=5.0, definition=SourceObject(Name='Forest'),
                         rainfallRunoffModel=runoff)
     catchment = SourceObject(DisplayName='A', DownstreamLink=None, FunctionalUnits=[unit])
@@ -2844,6 +2865,40 @@ def test_only_a_series_that_reaches_the_tables_needs_a_step_that_can_be_compared
             ('hourly', 3600, 'Sum', [link])]
     assert _unstated(monkeypatch, links=[link], data=data) == [
         ['unclear step', 'climate / irregular'], ['aggregated', 'climate / hourly']]
+
+
+class PluginModel(SourceObject):
+    '''A model of which one property is an input. The script's stand-ins put every series on rainfall.'''
+    input = None
+
+    def GetType(self):
+        def members(name):
+            return [SourceObject(IsDefined=lambda kind, inherit: kind is InputAttribute and name == self.input)]
+        return SourceObject(FullName=self.type_name, BaseType=None, GetMember=members)
+
+
+@pytest.mark.parametrize('seconds, problem', [(3600, 'aggregated'), (None, 'unclear step')])
+def test_a_shorter_series_on_a_plugins_model_matters_only_if_it_is_exported(monkeypatch, seconds, problem):
+    listed, unlisted = PluginModel('Example.Wet', input='rainfall'), PluginModel('Example.Wet', input='P')
+    unnamed, own = PluginModel('Example.Outer+Wet', input='rainfall'), PluginModel('Some.RunoffModel', input='P')
+    units = [SourceObject(IsActive=True, areaInSquareMeters=5.0, rainfallRunoffModel=m) for m in (listed, unlisted, unnamed, own)]
+    catchment = SourceObject(DisplayName='A', DownstreamLink=None, FunctionalUnits=units)
+    link = _settings('link 1', PluginModel('Example.Slow', input='P', InitialStorage=0))
+    data = [(name, seconds, 'Sum', targets) for name, targets in (
+        ('listed', [listed]), ('unlisted', [unlisted]), ('unnamed', [unnamed]), ('own', [own]), ('routing', [link.FlowRouting]),
+        ('both', [unlisted, own]), ('link', [link]))]
+    plugins = "[['Example.Wet', True], ['Example.Outer+Wet', False], ['Example.Slow', True]]"
+    assert _unstated(monkeypatch, links=[link], catchments=[catchment], data=data, plugins=plugins) == [
+        [problem, 'climate / ' + name] for name in ('listed', 'own', 'both', 'link')]
+
+
+def test_the_script_is_told_which_plugins_models_have_tables(stub, tmp_path):
+    _use_plugin(stub, 'Example.Outer+Wet')
+    stub.model_facts['types'] += [['Example.Wet', False], ['M', True]]
+    extract(stub, tmp_path)
+    script, = [s for s in stub.model.scripts if 'UseAnalyticalSolution' in s]
+    line, = [l for l in script.splitlines() if l.startswith('plugins = ')]
+    assert ast.literal_eval(line[10:]) == [['Example.Outer+Wet', False], ['Example.Wet', True]]
 
 
 # --- Analysis type
