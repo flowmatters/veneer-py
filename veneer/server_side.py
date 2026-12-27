@@ -691,6 +691,46 @@ class VeneerIronPython(object):
             return [None if d is None else d['Value'] for d in data]
         return data
 
+    def get_by_element(self, theThing, kind='value', namespace=None, input_set=None):
+        '''
+        Retrieve one answer for every element of a list query, also for those without a value, so that
+        values can't be taken for those of another element.
+
+        kind - 'value', or as get_data_sources or get_functions: 'data source' or 'function'
+
+        Returns a list of (identity of the element, whether there is a value, value). The identity is
+        text that stays the same for as long as the element is in the open project.
+        '''
+        if kind == 'data source':
+            # The loop body is %-formatted, so a % in the name is escaped.
+            input_set = 'None' if input_set is None else _unicode_literal(str(input_set)).replace('%', '\\u0025')
+            expression = 'H.FindDataSource(scenario,%s__init__.__self__,"%s",' + input_set + ')'
+        else:
+            expression = {'value': '%s%s', 'function': 'H.FindFunction(scenario,%s__init__.__self__,"%s")'}[kind]
+        script = self._init_script(namespace)
+        script += 'from System.Runtime.CompilerServices import RuntimeHelpers\n'
+        script += 'identities = []\nfound = []\nvalues = []\n'
+        # The answer is there before the value is asked for, which can fail
+        script += self._generateLoop(theThing, '\n'.join([
+            'element, path = (%s__init__.__self__, "%s")',
+            'identity = str(RuntimeHelpers.GetHashCode(element))',
+            'identities.append(identity)',
+            'found.append("0")',
+            'values.append(None)',
+            'values[-1] = ' + expression,
+            'found[-1] = "1"']))
+        # Text, as Veneer's answer is much longer for a list
+        script += '\nresult = [",".join(identities), "".join(found), values]\n'
+
+        resp = self.run_script(script)
+        if not resp['Exception'] is None:
+            raise Exception(resp['Exception'])
+        identities, found, values = self.simplify_response(resp['Response'])
+        identities = identities.split(',') if identities else []
+        if not len(identities) == len(found) == len(values):
+            raise Exception('Source gave an incomplete answer about %s' % theThing)
+        return list(zip(identities, [f == '1' for f in found], values))
+
     def _assignment(self, theThing, theValue, namespace=None, literal=False,
                     fromList=False, instantiate=False,
                     assignment="", post_assignment="",
@@ -1405,6 +1445,14 @@ class VeneerNetworkElementActions(object):
         if by_name:
             return dict(zip(self.names(**kwargs), resp))
         return resp
+
+    def values_by_element(self, parameter, kind='value', input_set=None, **kwargs):
+        '''
+        Return, for every element, a tuple: something that identifies it, whether it has the parameter, and
+        the value. kind is 'value', 'data source' or 'function'.
+        '''
+        accessor = self._build_accessor(self._translate_property(parameter), **kwargs)
+        return self._ironpy.get_by_element(accessor, kind, kwargs.get('namespace', self._ns), input_set)
 
     def names(self, **kwargs):
         '''

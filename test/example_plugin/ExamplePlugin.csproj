@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>ExamplePlugin</AssemblyName>
+    <RootNamespace>Example.Plugins</RootNamespace>
+    <!-- Not the company that Source's own assemblies name, as the export tells plugins from Source by it -->
+    <Company>Example</Company>
+    <Nullable>disable</Nullable>
+    <!-- So that the build doesn't hold the path it was made in -->
+    <DebugType>none</DebugType>
+    <!-- Source comes with other versions of some of .NET's own files, which the plugin doesn't use -->
+    <MSBuildWarningsAsMessages>MSB3277</MSBuildWarningsAsMessages>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=/example_plugin</PathMap>
+  </PropertyGroup>
+
+  <!-- Source's own files aren't copied to the build: it runs with those of the Source that loads it -->
+  <ItemGroup>
+    <Reference Include="TIME" HintPath="$(SourceFolder)\TIME.dll" Private="false" />
+    <Reference Include="TIME.ScenarioManagement" HintPath="$(SourceFolder)\TIME.ScenarioManagement.dll" Private="false" />
+    <Reference Include="RiverSystem" HintPath="$(SourceFolder)\RiverSystem.dll" Private="false" />
+  </ItemGroup>
+
+  <Target Name="CheckSourceFolder" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(SourceFolder)' == ''" Text="Give the folder of Source: -p:SourceFolder=..." />
+    <Error Condition="!Exists('$(SourceFolder)\RiverSystem.dll')" Text="Source isn't in the folder given by SourceFolder" />
+  </Target>
+
+</Project>
