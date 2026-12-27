@@ -87,7 +87,7 @@ The first three are the same for a plugin's constituent models.
 
 | Property | Decision | Reason |
 |---|---|---|
-| `RunOffAtEnd` | exported, or refused if off with routing whose tables can't state it | where runoff enters the link. The value on each link isn't saved, and is set only when a run starts |
+| `RunOffAtEnd` | exported. If off, refused with lag or Laurenson lag routing, and a warning for links with any other routing whose tables can't state it | where runoff enters the link. The value on each link isn't saved, and is set only when a run starts |
 | `SelectedInputSet` | exported; refused if it holds changes to the model | a run applies the changes. It uses the data of the topmost input set |
 | `SnapshotRunningConfiguration`, `SnapshotContainer` | refused if the run starts from a snapshot | taking snapshots only records |
 | `_operationsMaster`, `OperationsForecastManager` | refused if river operations are on | can replace inputs |

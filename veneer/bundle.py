@@ -106,6 +106,9 @@ WARNINGS = {
                         'Those values are not exported. "(left out: private)" stands in their place.',
     'unlisted_settings': 'These time series or functions are used by a plugin\'s runoff or routing models, on settings '
                          'that the export doesn\'t include. They are not exported.',
+    'runoff_at_link_start': 'The project adds the runoff from each catchment at the start of its link, not at the end. The '
+                            'export can\'t state that for the routing of these links, so the flows in them and '
+                            'downstream may differ from Source.',
     'constituent_attachments': 'These time series or functions are used by constituent models. They are not exported.',
     'possible_leftovers': 'These time series or functions are on models that aren\'t in the network. They are probably '
                           'left over from models that have been replaced, but a plugin model that the export doesn\'t '
@@ -709,20 +712,27 @@ class BundleExtractor(SourceExtractor):
 
     def _runoff_enters_at_start(self):
         '''
-        Whether a run adds the runoff from a catchment at the start of its link. Refuse a project
-        where it does and the table of a link's routing can't say so.
+        Whether a run adds the runoff from a catchment at the start of its link. If it does, refuse a
+        project that has links with lag routing, whose table can't say so, and warn of those with
+        routing that isn't known.
         '''
         model = self.v.model
         response = _query('where runoff enters links', model._safe_run, model._init_script() + RUNOFF_ENTRY_SCRIPT)
         at_end, others = model.simplify_response(response['Response'])
-        if not at_end and others:
+        lagged = [(name, kind) for name, kind in others if kind in LAGS]
+        if not at_end and lagged:
             message = ('The project is set to add the runoff from each catchment at the start of each link, not at its '
                        'end. The export doesn\'t support that for the routing of: %s' % ', '.join(
-                           '%s (%s)' % (name, kind) for name, kind in others))
-            if all(kind in LAGS for _, kind in others):
+                           '%s (%s)' % (name, kind) for name, kind in lagged))
+            # Other routing would lose the runoff
+            if len(lagged) == len(others):
                 message += ('. If it doesn\'t matter for your use, set the project to add the runoff at the end and save '
                             'it under a new name')
             raise BundleError(message)
+        if not at_end and others:
+            names = [name for name, _ in others]
+            self._add_warning('runoff_at_link_start', names)
+            logger.warning('%s They are: %s', WARNINGS['runoff_at_link_start'], ', '.join(_without_repeats(names)))
         return not at_end
 
     def _extract_routing_configuration(self):

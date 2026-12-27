@@ -884,19 +884,38 @@ LAG, LAURENSON_LAG, LAURENSON, MUSKINGUM = ['RiverSystem.Flow.%sWrapper' % n for
     'LaggedFlowRouting', 'LaurensonLag', 'Laurenson', 'Muskingum')]
 
 
-@pytest.mark.parametrize('types, can_change', [
-    ([LAG, LAG], True), ([LAG, LAURENSON_LAG], True),
-    # These lose runoff added at the end
-    ([MUSKINGUM, MUSKINGUM], False), ([LAG, LAURENSON], False), (['Some.Lag', LAG], False)])
-def test_runoff_at_the_start_of_a_link_whose_table_cannot_say_so_stops_the_export(stub, tmp_path, types, can_change):
+@pytest.mark.parametrize('types', [[LAG, LAG], [LAG, LAURENSON_LAG]])
+def test_runoff_at_the_start_of_a_link_whose_table_cannot_say_so_stops_the_export(stub, tmp_path, types):
     stub.other_routing = [['link 1', types[0]], ['link 2', types[1]]]
     extract(stub, tmp_path)
     stub.runoff_at_end = False
     with pytest.raises(BundleError, match='start of each link') as e:
         extract(stub, tmp_path)
     assert 'link 1 (%s), link 2 (%s)' % tuple(types) in str(e.value)
-    assert ('to add the runoff at the end' in str(e.value)) == can_change
+    assert 'to add the runoff at the end' in str(e.value)
     assert "doesn't support" in str(e.value)
+
+
+def test_runoff_at_the_start_of_links_with_unknown_routing_is_a_warning(stub, tmp_path, caplog):
+    stub.other_routing = [['link 1', MUSKINGUM], ['link 2', 'Example.Plugins.SlowReachRouting']]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {}                   # the runoff is added at the end
+    stub.runoff_at_end = False
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'runoff_at_link_start': ['link 1', 'link 2']}
+    assert 'link 1, link 2' in caplog.text
+
+
+@pytest.mark.parametrize('other', [MUSKINGUM, LAURENSON, 'Some.Lag'])
+def test_lagged_links_still_stop_it_and_only_they_are_named(stub, tmp_path, other):
+    stub.other_routing = [['link 1', LAG], ['link 2', other]]
+    stub.runoff_at_end = False
+    with pytest.raises(BundleError, match='start of each link') as e:
+        extract(stub, tmp_path)
+    assert 'link 1' in str(e.value) and 'link 2' not in str(e.value)
+    # The other would lose runoff added at the end
+    assert 'to add the runoff at the end' not in str(e.value)
 
 
 @pytest.mark.parametrize('bias, power, generic, used', [
