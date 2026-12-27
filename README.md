@@ -98,6 +98,9 @@ If the export can't be complete, it stops with the reason. The reasons are liste
 | `constituent_filters` | types of model | the constituent filters in the project. None is of the kind that Source lets change the flow. Their settings aren't exported. Source's own `PassThroughFilter`, which does nothing, isn't listed |
 | `plugin_constituent_models` | types of model | constituent models from a plugin: generation, filter or in-stream models. The export can't tell whether they change the flow, so the flows may differ from Source |
 | `in_stream_models_unread` | types of data | the export can't read the in-stream constituent models in these in this version of Source, so it can't tell whether any is from a plugin |
+| `settings_not_exported` | types of model | models from a plugin whose type has a name that can't be part of a file's name, so none of their settings are exported. The elements that have them are still in the tables of models. A name can be used if it has at most 150 characters, all of them letters without accents, digits, `_`, `.`, `+` or `-` |
+| `private_settings` | types of model | models from a plugin with a setting that holds a file path or your user name. `(left out: private)` is in the place of each such value |
+| `unlisted_settings` | time series and functions | on a plugin's runoff or routing model, but on a setting that isn't an input or parameter, or on a model in `settings_not_exported`. Not exported |
 | `constituent_attachments` | time series and functions | used by constituent models, so not exported |
 | `possible_leftovers` | time series and functions | on models that aren't in the network. Probably left over from models that have been replaced, but a plugin's model might use them. Not exported |
 | `leftovers` | time series and functions | left over from models that have been replaced. No effect, so not exported |
@@ -106,7 +109,7 @@ If the export can't be complete, it stops with the reason. The reasons are liste
 | `matched_by_position` | data sources | reloaded from a file in which some series now have another name, so check that the columns are the right ones |
 | `not_a_single_run` | the analysis | the project is set to run as another kind of analysis, which the export doesn't describe |
 
-It also stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source in Source, then export again. Two things to know about this check:
+It also stops if it would include a file path or your user name, including a path turned into a name, such as `C_Users_me_rain_csv`. Rename the data source in Source, then export again. Only the values of a plugin's settings don't stop it: they are replaced, with a warning. Two things to know about this check:
 
 * A data source, or a folder of them, named exactly like your login is refused, even if it is an ordinary word: with the login `sam`, a data source called `Sam`. Give it a longer name, such as `Sam Creek`. So is a name that ends with your login and looks like a path, with a single letter for the drive: `Zone_B_North_Sam`.
 * Names that came from files in other folders, such as `D_models_rain_csv`, are not recognised, so check them yourself.
@@ -135,7 +138,7 @@ A plugin's model on a catchment, on a link or on the scenario as a whole gives a
 
 * the scenario is empty, or has no subcatchments. Ockwa imports catchment models only;
 * a gauge adjusts flow to match observations (its unaccounted difference is on). Observations on any other gauge are left out, with a warning;
-* a time series or function is on something the export doesn't cover, such as a node or a catchment's area (one on a constituent model, or on a plugin's model of a catchment, a link or the whole scenario, gives a warning instead, but one left on an in-stream constituent model that has been replaced stops the export), or on a property that isn't an input or parameter of its runoff or routing model;
+* a time series or function is on something the export doesn't cover, such as a node or a catchment's area (one on a constituent model, or on a plugin's model of a catchment, a link or the whole scenario, gives a warning instead, but one left on an in-stream constituent model that has been replaced stops the export), or on a property that isn't an input or parameter of its runoff or routing model (if that model is a plugin's, that gives a warning instead);
 * several time series, or several functions, are on one property;
 * the project is set to add the runoff from each catchment at the start of its link, not at the end, and a link has routing other than storage routing or straight through routing. If those links all have lag routing or Laurenson lag routing, you can set the project to add the runoff at the end instead. Don't do that for other kinds, such as Muskingum: Source would lose the runoff;
 * a link is deactivated. So is a node, if that changes the flow: a storage, for example, or a node where links join;

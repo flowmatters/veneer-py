@@ -39,6 +39,17 @@ A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.p
 | Lag routing: `InitialStorage` | refused if the lag is at least half a time step | the water flows out in the run. A shorter lag is rounded to 0, and the water stays |
 | Lag routing: `lag` | no effect | worked out from `LagTimeInSeconds`, which is exported |
 
+## Runoff and routing models from a plugin
+
+| Setting | Decision | Reason |
+|---|---|---|
+| Inputs and parameters | exported | what the plugin does with them isn't known |
+| One that holds a file path or a user name | the value is replaced by `(left out: private)`, with a warning | plugins often have settings for files. On a model of Source's own, or on the link itself, it stops the export |
+| All those of a type whose name a file can't have | left out, with a warning that names the type | each type has files named after it. Such a type of Source's own is refused |
+| A series or function on anything else of the model | left out, with a warning | only inputs and parameters are in the tables. On a model of Source's own, or on the link itself, it is refused |
+
+The first three are the same for a plugin's constituent models.
+
 ## Nodes
 
 | Property | Decision | Reason |

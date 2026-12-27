@@ -102,7 +102,7 @@ class StubElements(VeneerNetworkElementActions):
             return []
         return [answer(r) for r in self.rows
                 if r.model is not None
-                and prop.split('.')[0] in self.stub.model.find_properties(r.model)]
+                and prop.split('.')[0] in self.stub.model.members_of(r.model)]
 
     def get_param_values(self, parameter, by_name=False, skip_nulls=True, **kwargs):
         if parameter == 'GetType().FullName':
@@ -169,15 +169,25 @@ class StubModel:
         }
         self.scripts = []
 
+    def _asked_about(self, model_type):
+        # The scripts for these import the type by its name
+        if re.search('[^A-Za-z0-9_.]', model_type):
+            raise Exception('Source could not read the script')
+        return self.types[model_type]
+
     def find_inputs(self, model_type):
-        return list(self.types[model_type]['inputs'])
+        return list(self._asked_about(model_type)['inputs'])
 
     def find_parameters(self, model_type):
-        return list(self.types[model_type]['parameters'])
+        return list(self._asked_about(model_type)['parameters'])
+
+    def members_of(self, model_type):
+        names = self.types[model_type]['inputs'] + self.types[model_type]['parameters']
+        return {n.split('.')[0]: 'Double' for n in names}
 
     def find_properties(self, model_type):
-        names = self.find_inputs(model_type) + self.find_parameters(model_type)
-        return {n.split('.')[0]: 'Double' for n in names}
+        self._asked_about(model_type)
+        return self.members_of(model_type)
 
     def expand_model(self, model_type):
         return model_type
@@ -667,6 +677,167 @@ def test_series_and_functions_on_constituent_models_are_left_out(stub, tmp_path,
     stub.other_uses = [[what, 'constituent', -1, 'constituents of A / Forest / TSS', 'Load', 'Observed TSS', True]]
     extract(stub, tmp_path)
     assert warnings_of(tmp_path) == {'constituent_attachments': ['Observed TSS']}
+
+
+# --- Settings of a plugin's models that can't be exported
+
+WET = 'Example.Plugins.WetPlainModel'
+PRIVATE = 'C:\\Users\\someone\\table.csv'
+
+
+def _use_plugin(stub, name=WET, inputs=(), parameters=(), rows=1, **values):
+    """Give the last units a plugin's runoff model, which has no series or functions."""
+    stub.model.types[name] = {'inputs': list(inputs), 'parameters': list(parameters)}
+    stub.model_facts['types'] = stub.model_facts['types'] + [[name, False]]
+    stub.model_facts.setdefault('members', []).append([name, sorted(stub.model.members_of(name))])
+    for row in stub.runoff[-rows:]:
+        row.model, row.values, row.series, row.functions = name, dict(values), {}, {}
+
+
+def test_a_plugins_private_setting_is_replaced(stub, tmp_path, caplog):
+    _use_plugin(stub, parameters=['TableFile', 'Rate'], rows=2, TableFile=PRIVATE, Rate=0.25)
+    with caplog.at_level('WARNING', logger='veneer.bundle'):
+        out = write_bundle(stub, tmp_path/'m.zip', 'M')
+    with zipfile.ZipFile(out) as z:
+        table = pd.read_csv(z.open('rr-%s.csv.gz' % WET), compression='gzip')
+        assert not any(b'someone' in (gzip.decompress(z.read(n)) if n.endswith('.gz') else z.read(n)) for n in z.namelist())
+    assert list(table['TableFile']) == ['(left out: private)'] * 2 and list(table['Rate']) == [0.25] * 2
+    warning, = _warnings_in(out)
+    assert (warning['code'], warning['items']) == ('private_settings', [WET])
+    assert WET in caplog.text and 'someone' not in caplog.text
+
+
+@pytest.mark.parametrize('value', [
+    PRIVATE, '\\\\server\\share', ['C:\\Users\\someone\\a.csv', 'b'], 'C_Users_STUB_USER_rain_csv', 'see "D:\\a, b\\c.csv"'])
+def test_only_the_private_values_of_a_plugin_are_replaced(stub, tmp_path, value):
+    _use_plugin(stub, inputs=['P'], parameters=['Note'], rows=2, Note='Upper, Creek')
+    stub.runoff[1].values.update(Note=value, P=value)
+    with zipfile.ZipFile(write_bundle(stub, tmp_path/'m.zip', 'M')) as z:
+        for table, prop, other in (('rr', 'Note', 'Upper, Creek'), ('rri', 'P', '0.5')):
+            values = pd.read_csv(z.open('%s-%s.csv.gz' % (table, WET)), compression='gzip', dtype=str)[prop]
+            assert list(values) == [other, '(left out: private)']
+
+
+def test_sources_own_private_setting_still_stops_the_export(stub, tmp_path):
+    stub.model_facts['types'] = [['M', True]]
+    stub.set_param('A', 'TableFile', PRIVATE)
+    with pytest.raises(BundleError, match='rr-M.csv.gz would include private text'):
+        write_bundle(stub, tmp_path/'m.zip', 'M')
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_private_setting_of_a_link_with_a_plugins_routing_still_stops_the_export(stub, tmp_path):
+    stub.model_facts['types'] = [['R', False]]           # link. leads to the link, which is Source's own
+    stub.links[0].values['link.Length'] = PRIVATE
+    with pytest.raises(BundleError, match='fr-R.csv.gz would include private text'):
+        write_bundle(stub, tmp_path/'m.zip', 'M')
+
+
+@pytest.mark.parametrize('what', ['element', 'column', 'series'])
+def test_private_names_still_stop_the_export_for_a_plugin(stub, tmp_path, what):
+    name = 'C_Users_someone_rain'
+    _use_plugin(stub, inputs=['P'], parameters=[name] if what == 'column' else [])
+    if what == 'element':
+        stub.runoff[-1].names = ('B', name)
+    if what == 'series':
+        stub.series[name] = {'rain': [1.0, 2.0, 3.0]}
+        stub.runoff[-1].series = {'P': [(name, 'rain')]}
+    with pytest.raises(BundleError, match='would include private text.*' + name):
+        write_bundle(stub, tmp_path/'m.zip', 'M')
+
+
+@pytest.mark.parametrize('name', ['Example.Plugins.Wet<Plain>', 'Example.Plugins.Wet|Plain', 'Example.Plugins.Wet`1[[A, B]]',
+                                  'Example.Plugins.Wet\u00e9', 'Example.Plugins.Wet' + 'x' * 132])
+def test_a_type_name_a_file_cannot_hold(stub, tmp_path, name):
+    # It has an input of Source's own model, so Source answers for it too when asked about that
+    _use_plugin(stub, name, inputs=['pet'], parameters=['k', 'Depth'], k=9.0)
+    stub.runoff.reverse()
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'settings_not_exported': [name]}
+    assert list(read(tmp_path, 'runoff_models')['model']) == [name, 'M']
+    assert not [p for p in tmp_path.iterdir() if 'Wet' in p.name]
+    # The values of the others are still with the right elements
+    for table, prop, value in (('rr', 'k', 1.0), ('rr-functions', 'k', '$f'), ('rr-inputs', 'pet', '/dataSources/rain/%s/rain' % DEFAULT)):
+        df = read(tmp_path, table + '-M')
+        assert list(df['Catchment']) == ['A'] and list(df[prop]) == [value]
+
+
+def test_a_type_name_of_150_characters_is_exported(stub, tmp_path):
+    name = 'Example.Plugins.' + 'x' * 134
+    _use_plugin(stub, name)
+    with zipfile.ZipFile(write_bundle(stub, tmp_path/'m.zip', 'M')) as z:
+        assert json.loads(z.read('run_config.json'))['warnings'] == [] and 'rr-%s.csv.gz' % name in z.namelist()
+
+
+def test_values_that_may_be_of_a_type_that_cannot_be_named_stop_the_export(stub, tmp_path):
+    _use_plugin(stub, 'Example.Plugins.Wet<Plain>', inputs=['pet'])
+    stub.model_facts['members'] = []
+    with pytest.raises(BundleError, match='returned 2 values for 1 models'):
+        extract(stub, tmp_path)
+
+
+@pytest.mark.parametrize('facts', [[['Source.Wet<Plain>', True]], []])       # or nobody can say whose it is
+def test_sources_own_type_name_that_a_file_cannot_hold_stops_the_export(stub, tmp_path, facts):
+    _use_plugin(stub, 'Source.Wet<Plain>')
+    stub.model_facts['types'] = facts
+    with pytest.raises(BundleError, match='Source.Wet<Plain>, part of Source itself'):
+        extract(stub, tmp_path)
+
+
+def test_constituent_and_routing_types_a_file_cannot_hold(stub, tmp_path):
+    names = ['Example.Plugins.%s<A>' % n for n in ('Pond', 'Slow', 'Settling')]
+    for row, name in zip((stub.generation[0], stub.links[0], stub.transport[0]), names):
+        row.model = name
+        stub.model.types[name] = {'inputs': [], 'parameters': []}
+        stub.model_facts['types'].append([name, False])
+    extract(stub, tmp_path)
+    found = warnings_of(tmp_path)
+    assert sorted(found['settings_not_exported']) == sorted(names)
+    assert not [p for p in tmp_path.iterdir() if '<' in p.name]
+
+
+@pytest.mark.parametrize('what', ['time series', 'function'])
+def test_a_series_on_an_unlisted_property(stub, tmp_path, what):
+    _use_plugin(stub, inputs=['P'])
+    stub.other_uses = [[what, 'runoff', 1, 'B / Forest', 'Depth', 'Depths', True]]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'unlisted_settings': ['Depths']}
+    # The same on Source's own
+    stub.model_facts['types'] = [[WET, True]]
+    with pytest.raises(BundleError, match='Depth of B / Forest: %s Depths is on a property not listed' % what):
+        extract(stub, tmp_path)
+
+
+def test_a_series_on_a_type_that_cannot_be_named_is_left_out(stub, tmp_path):
+    _use_plugin(stub, 'Example.Plugins.Wet<Plain>', inputs=['pet'])
+    stub.series['wet'] = {'depth': [1.0, 2.0, 3.0]}
+    stub.runoff[-1].series = {'pet': [('wet', 'depth')]}
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path)['unlisted_settings'] == ['wet/depth']
+    assert 'wet' not in (tmp_path/'input_series.json').read_text()
+
+
+def test_a_listed_input_that_source_gives_no_series_for_still_stops_the_export(stub, tmp_path):
+    _use_plugin(stub, inputs=['P'])
+    stub.other_uses = [['time series', 'runoff', 1, 'B / Forest', 'P', 'Depths', True]]
+    with pytest.raises(BundleError, match='P of B / Forest'):
+        extract(stub, tmp_path)
+
+
+def test_a_series_on_a_link_with_a_plugins_routing_still_stops_the_export(stub, tmp_path):
+    stub.model_facts['types'] = [['R', False]]
+    stub.other_uses = [['time series', 'link', 0, 'link 1', 'Flux', 'Seepage', True]]
+    with pytest.raises(BundleError, match='Flux of link 1'):
+        extract(stub, tmp_path)
+    stub.other_uses[0][1] = 'routing'                     # the plugin's model itself
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path) == {'unlisted_settings': ['Seepage']}
+
+
+def test_the_members_of_plugins_types_are_given(scenario, monkeypatch):
+    scenario.unit.rainfallRunoffModel = Runoff('Example.Plugins.Wet<Plain>', Depth=1.0)
+    (name, members), = _model_facts(scenario, monkeypatch)['members']
+    assert name == 'Example.Plugins.Wet<Plain>' and 'Depth' in members
 
 
 def test_the_export_stops_if_source_cannot_say_what_the_filters_do(stub, tmp_path):
@@ -1799,7 +1970,7 @@ def test_the_types_of_all_models_are_given_with_whose_they_are(scenario, monkeyp
 
 def test_elements_without_models_have_no_facts(scenario, monkeypatch):
     scenario.link.FlowRouting = scenario.unit.rainfallRunoffModel = None
-    assert _model_facts(scenario, monkeypatch) == {'types': [], 'filters': [], 'unread': []}
+    assert _model_facts(scenario, monkeypatch) == {'types': [], 'filters': [], 'unread': [], 'members': []}
 
 
 @pytest.mark.parametrize('interfaces, changes', [

@@ -100,6 +100,12 @@ WARNINGS = {
     'in_stream_models_unread': 'The in-stream constituent models in these kinds of data can\'t be read in this version of '
                                'Source. The export can\'t tell whether any is from a plugin that changes the flow, so the '
                                'flows may differ from Source.',
+    'settings_not_exported': 'These types of model are from a plugin, and have names that a file can\'t have. None of '
+                             'their settings are exported.',
+    'private_settings': 'These types of model are from a plugin, and have settings that hold a file path or a user name. '
+                        'Those values are not exported. "(left out: private)" stands in their place.',
+    'unlisted_settings': 'These time series or functions are used by a plugin\'s runoff or routing models, on settings '
+                         'that the export doesn\'t include. They are not exported.',
     'constituent_attachments': 'These time series or functions are used by constituent models. They are not exported.',
     'possible_leftovers': 'These time series or functions are on models that aren\'t in the network. They are probably '
                           'left over from models that have been replaced, but a plugin model that the export doesn\'t '
@@ -116,6 +122,13 @@ WARNINGS = {
     'not_a_single_run': 'The project is set to run as this analysis, not as a single run. The export describes the model, '
                         'with the period set for the analysis, but not how the analysis runs it.',
 }
+
+# The names of types that can be part of a file's name. Whatever reads the export must know the same
+# ones, as it expects tables for these
+_FILE_NAME = re.compile('[A-Za-z0-9_.+-]{1,150}')
+
+# What stands in the tables for a value of a plugin's setting that is a file path or holds a user name
+PRIVATE_VALUE = '(left out: private)'
 
 # Routing, of the kinds whose tables can't state where runoff enters, that can add it at the end of the
 # link instead. Any other, eg Muskingum, loses runoff added there
@@ -195,7 +208,7 @@ def _without_repeats(values):
     return list(dict.fromkeys(values))
 
 
-def _checked(source, models, members):
+def _checked(source, models, members, left_out=()):
     '''
     A copy of source whose property queries must return one value for each model that has the
     property.
@@ -204,6 +217,7 @@ def _checked(source, models, members):
     with models by position, so any other number of values would go to the wrong elements.
 
     models: the model type of each element. members: model type -> names of its members.
+    left_out: model types that the copy treats as no model, so that nothing is asked about them.
     '''
     known = set(name for names in members.values() for name in names)
 
@@ -216,12 +230,16 @@ def _checked(source, models, members):
                 if len(values) != len(having):
                     raise BundleError('%s of %s: Source returned %d values for %d models' % (
                         parameter, ', '.join(_without_repeats(having)), len(values), len(having)))
+                if left_out:
+                    values = [v for v, m in zip(values, having) if m not in left_out]
             return values
         return get
 
     result = copy.copy(source)
     for name in ('get_param_values', 'get_data_sources', 'get_functions'):
         setattr(result, name, checked(getattr(source, name)))
+    if left_out:
+        result.get_models = lambda **kwargs: [None if m in left_out else m for m in models]
     return result
 
 
@@ -237,6 +255,9 @@ class BundleExtractor(SourceExtractor):
         self._ensure()
         self.warnings = []
         self.model_types = {}
+        # Types of plugins' models: without tables, and with a private value replaced
+        self.without_settings = []
+        self.with_private_values = []
 
         self.progress('Getting the network')
         self.network = _query('network', self.v.retrieve_json, '/network')
@@ -256,6 +277,7 @@ class BundleExtractor(SourceExtractor):
         self._extract_generation_configuration()
         links = self._extract_routing_configuration()
         self._warn_of_constituent_models()
+        self._warn_of_settings()
         self._check_uses({'runoff': runoff, 'routing': links, 'link': links})
         # Only now are the exported series known. The tables above hold their names, not their values
         paths = set(runoff['time series'].values())
@@ -396,6 +418,7 @@ class BundleExtractor(SourceExtractor):
         filter that changes the flow. Sets model_facts, to a dict of
           own: type of model -> whether it is part of Source itself, not of a plugin
           filters: [type, whether it is Source's own, place, whether it changes the flow] of each filter
+        and plugin_members, to a dict of type of a plugin's model -> names of its members.
         '''
         model = self.v.model
         response = _query('asking Source about constituent filters', model._safe_run,
@@ -409,6 +432,10 @@ class BundleExtractor(SourceExtractor):
             self._add_warning('in_stream_models_unread', facts['unread'])
             logger.warning('%s They are: %s', WARNINGS['in_stream_models_unread'], ', '.join(facts['unread']))
         self.model_facts = {'own': own, 'filters': facts['filters']}
+        # Of plugins' types only
+        self.plugin_members = {}
+        for model_type, names in facts.get('members') or []:
+            self.plugin_members.setdefault(model_type, set()).update(names)
 
         places = {}
         for model_type, is_own, place, changes_flow in facts['filters']:
@@ -436,6 +463,17 @@ class BundleExtractor(SourceExtractor):
                 ('plugin_constituent_models',
                  [m for m, is_own in self.model_facts['own'].items() if not is_own and m not in flow_models]
                  + [f[0] for f in filters if not f[1]])):
+            if types:
+                self._add_warning(code, types)
+                logger.warning('%s They are: %s', WARNINGS[code], ', '.join(_without_repeats(types)))
+
+    def _is_plugins(self, model_type):
+        '''Whether a type of model is a plugin's. Not if Source didn't say, so that it is treated as Source's own.'''
+        return self.model_facts['own'].get(model_type) is False
+
+    def _warn_of_settings(self):
+        '''Name the plugins' models whose settings were left out. Call once the tables are written.'''
+        for code, types in (('settings_not_exported', self.without_settings), ('private_settings', self.with_private_values)):
             if types:
                 self._add_warning(code, types)
                 logger.warning('%s They are: %s', WARNINGS[code], ', '.join(_without_repeats(types)))
@@ -582,6 +620,7 @@ class BundleExtractor(SourceExtractor):
         covered = {}
         left_out = {'replaced': {}, 'unsure': {}, 'plugin': {}, 'constituent': {}}
         observed = []
+        unlisted = []
         for what, kind, position, element, prop, name, is_used, identifier in model.simplify_response(response):
             if kind in exported:
                 # Source can record one series twice on a property
@@ -619,6 +658,13 @@ class BundleExtractor(SourceExtractor):
             # The link's own properties are reached through its routing model
             column = 'link.' + prop if kind == 'link' else prop
             if (position, column) not in exported[kind][what]:
+                # A link itself is Source's own, whatever its routing is
+                listed = None if kind == 'link' else exported[kind]['plugins'].get(position)
+                if listed and prop not in listed[what]:
+                    unlisted += [name for name, _ in uses]
+                    logger.warning('%s of %s: %s %s is on a setting of a plugin\'s model that the export doesn\'t '
+                                   'include; not exported', prop, element, what, names)
+                    continue
                 problem = '%s %s is on a property not listed as an input%s of its model' % (
                     what, names, ' or parameter' if what == 'function' else '')
             elif len(uses) > 1:
@@ -629,6 +675,8 @@ class BundleExtractor(SourceExtractor):
             else:
                 continue
             problems.append('%s of %s: %s' % (prop, element, problem))
+        if unlisted:
+            self._add_warning('unlisted_settings', unlisted)
 
         if problems:
             raise BundleError('The project can\'t be exported completely (%d problem(s))' % len(problems),
@@ -705,8 +753,12 @@ class BundleExtractor(SourceExtractor):
 
         as_run: a function that gives a table of parameters the values that the start of a run would.
 
+        A plugin's model whose type can't be part of a file's name gets no tables but the first. One of
+        Source's own is refused.
+
         With attachments, returns the paths in the time series tables and the names in the function
-        tables, each by the position of the element among all of them and the property's name.
+        tables, each by the position of the element among all of them and the property's name. Also
+        plugins: for the position of each plugin's model, the properties that each kind of table lists.
         '''
         self.progress('Getting %s' % path)
         source = self.v.model
@@ -722,13 +774,21 @@ class BundleExtractor(SourceExtractor):
             [n + (m,) for n, m in zip(names, models)], columns=ids + ['model']))
 
         types = self.model_types[path] = _without_repeats(m for m in models if m is not None)
+        left_out = [m for m in types if not _FILE_NAME.fullmatch(m)]
+        own = [m for m in left_out if not self._is_plugins(m)]
+        if own:
+            raise BundleError('%s: the export can\'t include the settings of models with these names: %s' % (
+                path, ', '.join('%s, part of Source itself' % m for m in own)))
+        self.without_settings += left_out
+        types = [m for m in types if m not in left_out]
         find = self.v.model
         # Sorted because their order can change from run to run
         inputs = {m: sorted(_query('find_inputs', find.find_inputs, m)) for m in types}
         parameters = {m: sorted(_query('find_parameters', find.find_parameters, m)) for m in types}
         either = {m: _without_repeats(inputs[m] + parameters[m]) for m in types}
         members = {m: _query('find_properties', find.find_properties, m) for m in types}
-        source = _checked(source, models, members)
+        members.update((m, self.plugin_members.get(m, ())) for m in left_out)
+        source = _checked(source, models, members, left_out)
 
         def write(prefix, properties, name, tabulate, *args, **options):
             '''Write a table for each model type, with a row per element and a column per property.'''
@@ -744,6 +804,8 @@ class BundleExtractor(SourceExtractor):
                 if len(table) != models.count(m):
                     raise BundleError('%s of %s: %d rows for %d models' % (
                         name, m, len(table), models.count(m)))
+                if prefix in (param_prefix, param_prefix + 'i') and self._is_plugins(m):
+                    table = self._without_private_values(m, table, properties[m])
                 self.write_csv('%s-%s' % (prefix, m), table[ids + properties[m]])
             return tables
 
@@ -762,7 +824,22 @@ class BundleExtractor(SourceExtractor):
             return {(position, p): name for m in types for p in properties[m]
                     for position, name in zip([i for i, other in enumerate(models) if other == m], tables[m][p])
                     if name}
-        return {'time series': attached(series, inputs), 'function': attached(functions, either)}
+        return {'time series': attached(series, inputs), 'function': attached(functions, either), 'plugins': {
+            position: {'time series': inputs.get(m, ()), 'function': either.get(m, ())}
+            for position, m in enumerate(models) if self._is_plugins(m)}}
+
+    def _without_private_values(self, model_type, table, properties):
+        '''The table of a plugin's model, with any value that is a file path or holds a user name replaced.'''
+        for p in properties:
+            # Those with a . lead to the link, which is Source's own
+            if '.' in p or table[p].dtype.kind in 'biuf':
+                continue
+            # Between commas, as it is in the file
+            private = [_has_private_text(',%s,' % (value,), self.private) for value in table[p]]
+            if any(private):
+                table = table.assign(**{p: [PRIVATE_VALUE if hide else value for value, hide in zip(table[p], private)]})
+                self.with_private_values.append(model_type)
+        return table
 
     def _extract_input_series(self, paths):
         self.progress('Getting input time series')

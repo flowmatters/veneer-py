@@ -281,6 +281,8 @@ def path_of(group):
 #   filters: [[type, whether it is Source's own, place, whether it changes the flow], ...], for each
 #     constituent filter but Source's own PassThroughFilter, which does nothing. Source starts with it
 #   unread: [type of constituent data, ...] whose in-stream models couldn't be read
+#   members: [[type, names of its members], ...] for each plugin's type. Asking about a type by its name
+#     isn't possible for every name, eg not for Wet<Plain>
 #
 # A filter changes the flow if it has the interface that Source uses for that, named here as in 6.10.
 # None of Source's own had it.
@@ -295,6 +297,7 @@ passes_through = 'RiverSystem.Catchments.Models.ContaminantFilteringModels.PassT
 types = []
 filters = []
 unread = []
+members = []
 looked_at = {}
 
 def look_at(model):
@@ -303,6 +306,8 @@ def look_at(model):
         looked_at[kind] = [kind.FullName, is_sources_own(model)]
         if looked_at[kind] not in types:
             types.append(looked_at[kind])
+        if not looked_at[kind][1]:
+            members.append([kind.FullName, [str(name) for name in dir(model)]])
     return looked_at[kind]
 
 network = scenario.Network
@@ -330,7 +335,7 @@ for element in network.ConstituentsManagement.Elements or []:
 for model in models:
     if model is not None:
         look_at(model)
-result = {'types': types, 'filters': filters, 'unread': unread}
+result = {'types': types, 'filters': filters, 'unread': unread, 'members': members}
 '''
 
 # Lists every use of a time series or function in the scenario, as
