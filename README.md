@@ -91,9 +91,9 @@ If the export can't be complete, it stops with the reason. The reasons are liste
 | Code | Items | Meaning |
 |---|---|---|
 | `unrecognised_plugins` | types of model, each with its plugin | a plugin that isn't part of Source has added a model to the scenario, or adds one to every project it is loaded with. The export can't tell what it changes, so the flows in Ockwa may differ from Source. With `--with-results`, the flows include what the plugin did in the run |
-| `plugins_on_links` | links | a plugin has put a model on these links, which can change the link during a run. It isn't exported, so the flows in these links and downstream may differ from Source |
-| `plugins_on_catchments` | catchments | the same for catchments, whose flow the model can change |
-| `plugin_types_on_elements` | types of model | the plugin models on those links and catchments |
+| `plugins_on_links` | links | a plugin has put a model on these links, or they are of a plugin's own type, which can change the link during a run. It isn't exported, so the flows in these links and downstream may differ from Source |
+| `plugins_on_catchments` | catchments | the same for catchments and the functional units in them, whose flow the plugin can change |
+| `plugin_types_on_elements` | types of model | the plugin models on those links and catchments, and any plugin's own types of link, catchment or functional unit |
 | `plugin_inputs` | time series and functions | used by a plugin's model, so not exported |
 | `possible_leftovers` | time series and functions | on models that aren't in the network. Probably left over from models that have been replaced, but a plugin's model might use them. Not exported |
 | `leftovers` | time series and functions | left over from models that have been replaced. No effect, so not exported |
@@ -119,7 +119,7 @@ The exported values must be the ones a run in Source would use, so what happens 
 * a catchment has a catchment model, or a link a model added to it, that is part of Source itself. The message says so;
 * a link with storage routing has an active groundwater model, including Source's own. It moves water between the link and the groundwater, which changes the flow. Groundwater models that a run doesn't use don't matter.
 
-A plugin's model on a catchment, on a link or on the scenario as a whole gives a warning instead, unless it is a link's active groundwater model. A model counts as Source's own if its file is in Source's folder and names the same company as Source's main file.
+A plugin's model on a catchment, on a link or on the scenario as a whole gives a warning instead, unless it is the active groundwater model of a link with storage routing. A link, catchment or functional unit whose own type is a plugin's gives the same warnings. A model counts as Source's own if its file is in Source's folder and names the same company as Source's main file.
 
 **Input sets.** The export uses the project's current input set. It stops if:
 

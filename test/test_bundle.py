@@ -1398,21 +1398,22 @@ def _change(*path):
     return change
 
 
-UNKNOWN_ON_NODES = [
+# Types that could hold a model, in places where a plugin's type counts as unknown too
+UNKNOWN_FROM_ANYONE = [
+    _change('unit', 'Unit'), _change('link', 'Link'), _change('catchment', 'Catchment'),
     _change('nodes', 0, 'Node'), _change('nodes', 0, 'NodeModel', 'Weir'),
     lambda s, maker: setattr(s.nodes[0], 'NodeModel', _weir(Routing(maker + 'Wrapper'))),
     lambda s, maker: setattr(s.nodes[0], 'FlowPartitioning', SourceObject(maker + 'Partitioning')),
     lambda s, maker: setattr(s.nodes[1].NodeModel, 'ForecastModel', SourceObject(maker + 'Forecast'))]
-UNKNOWN_ELSEWHERE = [
-    _change('unit', 'Unit'), _change('link', 'Link'), _change('catchment', 'Catchment'),
+UNKNOWN_UNLESS_A_PLUGINS = [
     _change('link', 'FlowRouting', 'Wrapper'), _change('unit', 'rainfallRunoffModel', 'Wrapper'),
     lambda s, maker: s.catchment.CatchmentModels.append(SourceObject(maker + 'CatchmentModel')),
     lambda s, maker: s.link.PluginDataModels.append(SourceObject(maker + 'LinkData')),
     lambda s, maker: s.link.GroundWaterModels.append(SourceObject(maker + 'Groundwater'))]
 
 
-@pytest.mark.parametrize('maker, change', [('RiverSystem.Unlisted.', c) for c in UNKNOWN_ON_NODES + UNKNOWN_ELSEWHERE] + [
-    ('Plugin.', c) for c in UNKNOWN_ON_NODES])
+@pytest.mark.parametrize('maker, change', [('RiverSystem.Unlisted.', c) for c in UNKNOWN_FROM_ANYONE + UNKNOWN_UNLESS_A_PLUGINS] + [
+    ('Plugin.', c) for c in UNKNOWN_FROM_ANYONE])
 @pytest.mark.parametrize('model', [Runoff, Routing])
 def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, monkeypatch, maker, change, model):
     change(scenario, maker)
@@ -1420,14 +1421,20 @@ def test_a_model_an_unknown_type_could_hold_is_not_called_replaced(scenario, mon
     assert kind == 'other' and 'A - Forest:Rain' in name and maker in name
 
 
-@pytest.mark.parametrize('change', UNKNOWN_ELSEWHERE)
+@pytest.mark.parametrize('change', UNKNOWN_UNLESS_A_PLUGINS)
 @pytest.mark.parametrize('model', [Runoff, Routing])
-def test_a_model_that_a_plugins_type_on_an_element_could_hold_may_be_left_over(scenario, monkeypatch, change, model):
+def test_a_model_that_a_plugins_model_on_an_element_could_hold_may_be_left_over(scenario, monkeypatch, change, model):
     change(scenario, 'Plugin.')
     assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain') == ['unsure', -1, 'A - Forest:Rain']
     # Nothing is known of what an unlisted type of Source's own holds, whatever plugins there are
     scenario.nodes[0].FlowPartitioning = SourceObject('RiverSystem.Unlisted')
     assert scenario.owner(model(), monkeypatch, 'A - Forest:Rain')[0] == 'other'
+
+
+@pytest.mark.parametrize('change', UNKNOWN_FROM_ANYONE[:3])
+def test_another_object_of_a_plugin_with_a_type_of_element_stops_the_export(scenario, monkeypatch, change):
+    change(scenario, 'Plugin.')
+    assert scenario.owner(SourceObject('Plugin.Part'), monkeypatch, 'Part')[0] == 'other'
 
 
 @pytest.mark.parametrize('assembly, kind', [('Example.Plugins', 'unsure'), ('RiverSystem.Example', 'other')])
@@ -1808,7 +1815,7 @@ class Configuration(SourceObject):
 MISSING = Exception('Reload on Run is set on a parameter set for this file: C:\\secret\\x.txt, but the file does not exist')
 
 
-def _start_changes(sets, current, plugins=(), snapshot=False, operations=False, catchments=(), links=()):
+def _start_changes(sets, current, plugins=(), snapshot=False, operations=False, catchments=(), links=(), company='Maker'):
     """
     What the script finds, for input sets given as
     name -> (lines or exception, file?, parent, whether the changes are linked to the parent's)
@@ -1825,7 +1832,7 @@ def _start_changes(sets, current, plugins=(), snapshot=False, operations=False, 
                            ParameterSets=list(entries.values()))
     recorder = SourceObject('RiverSystem.Utils.RecorderPlugin', interfaces=['IPluginAfterStep`1'])
     scenario = SourceObject(
-        'RiverSystem.RiverSystemScenario',
+        'RiverSystem.RiverSystemScenario', company=company,
         AllPluginDataModels=[manager, recorder] + list(plugins),
         Network=SourceObject(InputSets=list(objects.values()), Catchments=list(catchments), Links=list(links)),
         OperationsMaster=None if operations is None else SourceObject(OperationsEnabled=operations),
@@ -1879,8 +1886,13 @@ def test_any_plugin_model_that_is_not_of_source_itself_is_found():
 
 
 def _link(name, models=(), active=None, plugins=(), routing=Routing()):
-    return SourceObject(DisplayName=name, PluginDataModels=list(plugins), GroundWaterModels=list(models),
-                        ActiveGroundwaterModel=active, FlowRouting=routing)
+    return SourceObject('RiverSystem.Link', DisplayName=name, PluginDataModels=list(plugins),
+                        GroundWaterModels=list(models), ActiveGroundwaterModel=active, FlowRouting=routing)
+
+
+def _catchment(name, models=(), units=()):
+    return SourceObject('RiverSystem.Catchments.Catchment', DisplayName=name, CatchmentModels=models,
+                        FunctionalUnits=[SourceObject(t) for t in ('RiverSystem.Catchments.StandardFunctionalUnit',) + units])
 
 
 NO_CHANGES = {'Dry': ([], False, None, False)}
@@ -1901,11 +1913,40 @@ def test_a_plugins_model_on_a_link_is_told_from_sources_own():
 
 def test_a_plugins_model_on_a_catchment_is_told_from_sources_own():
     plugins, own = _example_models()
-    catchments = [SourceObject(DisplayName='Lower Creek', CatchmentModels=None),
-                  SourceObject(DisplayName='Upper Creek', CatchmentModels=[plugins, own])]
+    catchments = [_catchment('Lower Creek', None), _catchment('Upper Creek', [plugins, own])]
     assert _start_changes(NO_CHANGES, 'Dry', catchments=catchments) == [
         ['plugin on catchment', 'Upper Creek', 'Example.Plugins.Leak'],
         ['catchment', 'Upper Creek', 'RiverSystem.Example.Leak']]
+
+
+def test_a_plugins_own_type_of_link_is_found():
+    links = [_link('Long Reach'), _link('Far Reach'), _link('Side Reach')]
+    links[0].type_name = 'Example.Plugins.Canal'
+    links[1].type_name = 'RiverSystem.Unlisted'
+    assert _start_changes(NO_CHANGES, 'Dry', links=links) == [['plugin on link', 'Long Reach', 'Example.Plugins.Canal']]
+
+
+def test_a_plugins_own_type_of_catchment_or_functional_unit_is_found():
+    catchments = [_catchment('Upper Creek'), _catchment('Mid Creek', units=('RiverSystem.Unlisted', 'Example.Plugins.Terrace')),
+                  _catchment('Lower Creek')]
+    catchments[0].type_name = 'Example.Plugins.Basin'
+    assert _start_changes(NO_CHANGES, 'Dry', catchments=catchments) == [
+        ['plugin on catchment', 'Upper Creek', 'Example.Plugins.Basin'],
+        ['plugin on catchment', 'Mid Creek', 'Example.Plugins.Terrace']]
+
+
+def test_an_element_with_several_types_from_plugins_is_named_once(stub, tmp_path):
+    plugins, _ = _example_models()
+    link = _link('Long Reach', plugins=[plugins, plugins])
+    link.type_name = 'Example.Plugins.Canal'
+    catchment = _catchment('Upper Creek', [plugins], ('Example.Plugins.Terrace',)*2)
+    catchment.type_name = 'Example.Plugins.Basin'
+    stub.start_changes = _start_changes(NO_CHANGES, 'Dry', catchments=[catchment], links=[link])
+    extract(stub, tmp_path)
+    found = warnings_of(tmp_path)
+    assert sorted(found.pop('plugin_types_on_elements')) == [
+        'Example.Plugins.' + name for name in ('Basin', 'Canal', 'Leak', 'Terrace')]
+    assert found == {'plugins_on_links': ['Long Reach'], 'plugins_on_catchments': ['Upper Creek']}
 
 
 def test_a_plugins_groundwater_model_is_told_from_sources_own():
@@ -1944,7 +1985,10 @@ def test_nothing_is_told_apart_if_sources_own_assembly_does_not_say_whose_it_is(
 def test_the_export_stops_if_it_cannot_tell_which_models_are_sources_own(stub, tmp_path, monkeypatch):
     def failing(script):
         if 'GetInstructions' in script:
-            raise Exception({'Message': "Couldn't tell which models are Source's own", 'InnerException': None})
+            try:
+                _start_changes(NO_CHANGES, 'Dry', links=[_link('Long Reach')], company=None)
+            except Exception as e:
+                raise Exception({'Message': str(e), 'InnerException': None})     # as Veneer passes it on
         return run(script)
     run = stub.model._safe_run
     monkeypatch.setattr(stub.model, '_safe_run', failing)

@@ -22,6 +22,7 @@ A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.p
 | `Evaporation`, `RainFall`, `TimeSeriesFlux` | exported | the first two have no effect without a rating curve |
 | `GroundWaterActive`, `GroundWaterModels` | refused if active with storage routing | moves water in or out of the link. Otherwise no effect |
 | `PluginDataModels` | a warning for a plugin's model, which isn't exported; refused if the model is part of Source itself | can change the link during a run. What a plugin's does isn't known. Source 6.10 has no model of its own for this. Series and functions that a plugin's model uses, or might, are left out with a warning |
+| The type of the link itself | a warning if it is a plugin's | as `PluginDataModels`. A leftover series or function that it might use stops the export |
 | `NumberOfDivisions` | exported | lag routing sets its own; straight through routing doesn't use it |
 | `TravelTime` | no effect | worked out again when a run starts |
 | `RoutingOrdering`, `Elevation` | no effect | orders; water levels |
@@ -55,6 +56,7 @@ A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.p
 |---|---|---|
 | Catchment: `_link` | exported; a second catchment on one link refused | a run uses only the first. A catchment without a link isn't run, and the network shows it has none |
 | Catchment: `CatchmentModels` | as `PluginDataModels` of a link | can change the flow from the catchment |
+| The type of the catchment, or of a functional unit | as the type of a link | can change the flow from the catchment |
 | Catchment: `AreaCharacteristic` | no effect | a run uses the areas of the functional units |
 | Functional unit: `isActive` | refused if off, unless the area is 0 | it isn't run, so gives no runoff |
 | Functional unit: `FunctionalUnitDamCharacteristic` | no effect | a run doesn't read it |

@@ -75,10 +75,10 @@ def element_plugin_models():
 # replaced for a runoff or link routing model that nothing in the scenario has any more. That can
 # only be said if everything that could have one was looked at, so it depends on every element
 # and model being of a type listed here: these hold no such model except where the script looks.
-# Any other type of Source's own, or on a node, makes the kind other.
+# Any other type of Source's own, of an element or of anything on a node makes the kind other.
 #
 # Plugin models on the scenario, links and catchments are reported to the user, as what they do isn't
-# known, and the tables give the types of runoff and routing models. So a plugin's type in those places
+# known, and the tables give the types of runoff and routing models. So a plugin's model in those places
 # doesn't make the kind other: it is plugin for something of the plugin's, and unsure for a model that
 # would be replaced, but that the plugin might use. A model that Source itself has added to the
 # scenario, in a version not checked, counts as a plugin's, but no other object of Source's is taken
@@ -95,8 +95,8 @@ plugin_models = unknown_plugin_models() + element_plugin_models()
 # The names of the assemblies of these and of the plugins' other types that are found below
 plugins = set([plugin_of(m) for m in plugin_models])
 
-def check_on_node(target, *known):
-    # Nothing else reports a plugin's type here, so it is as unknown as one of Source's own
+def check_strictly(target, *known):
+    # For what isn't only a model that the plugin added: a plugin's type is as unknown as one of Source's own
     if target is not None and target.GetType().FullName not in known:
         unknown.append(target.GetType().FullName)
 
@@ -145,39 +145,39 @@ for variable in network.FunctionManager.Variables:
 for position, node in enumerate(network.Nodes):
     other(node, 'node ' + node.Name)
     other(node.NodeModel, 'node ' + node.Name)
-    check_on_node(node, 'RiverSystem.Node')
-    check_on_node(node.NodeModel, 'RiverSystem.Nodes.Confluence.ConfluenceNodeModel',
-                  'RiverSystem.Nodes.Gauge.GaugeNodeModel', 'RiverSystem.Nodes.WeirNodeModel')
-    check_on_node(node.FlowPartitioning)
+    check_strictly(node, 'RiverSystem.Node')
+    check_strictly(node.NodeModel, 'RiverSystem.Nodes.Confluence.ConfluenceNodeModel',
+                   'RiverSystem.Nodes.Gauge.GaugeNodeModel', 'RiverSystem.Nodes.WeirNodeModel')
+    check_strictly(node.FlowPartitioning)
     # A weir has a reach with its own routing, which isn't among the links
     reach = getattr(node.NodeModel, 'UpstreamReach', None)
     if reach is not None:
         other(reach, 'the reach upstream of node ' + node.Name)
         other(reach.FlowRouting, 'the reach upstream of node ' + node.Name)
-        check_on_node(reach, 'RiverSystem.WeirUpstreamReach')
-        check_routing(reach.FlowRouting, check_on_node)
+        check_strictly(reach, 'RiverSystem.WeirUpstreamReach')
+        check_routing(reach.FlowRouting, check_strictly)
     if isinstance(node.NodeModel, GaugeNodeModel):
         owners[node.NodeModel] = ['gauge', position, 'node ' + node.Name]
         # The type a gauge starts with
-        check_on_node(node.NodeModel.ForecastModel, 'RiverSystem.Operations.ForecastModels.TrendForecastModel')
+        check_strictly(node.NodeModel.ForecastModel, 'RiverSystem.Operations.ForecastModels.TrendForecastModel')
 units = 0
 for c in network.Catchments:
     other(c, 'catchment ' + c.DisplayName)
     other(getattr(c, 'characteristics', None), 'catchment ' + c.DisplayName)
-    check(c, 'RiverSystem.Catchments.Catchment')
+    check_strictly(c, 'RiverSystem.Catchments.Catchment')
     for model in each(c, 'CatchmentModels'):
         check(model)
     for fu in c.FunctionalUnits:
         name = c.DisplayName + ' / ' + fu.definition.Name
         other(fu, 'functional unit ' + name)
-        check(fu, 'RiverSystem.Catchments.StandardFunctionalUnit')
+        check_strictly(fu, 'RiverSystem.Catchments.StandardFunctionalUnit')
         check_runoff(fu.rainfallRunoffModel)
         if fu.rainfallRunoffModel is not None:
             owners[fu.rainfallRunoffModel] = ['runoff', units, name]
         units += 1
 for position, link in enumerate(network.Links):
     owners[link] = ['link', position, link.DisplayName]
-    check(link, 'RiverSystem.Link')
+    check_strictly(link, 'RiverSystem.Link')
     check_routing(link.FlowRouting)
     for model in each(link, 'PluginDataModels'):
         check(model)
@@ -362,7 +362,8 @@ def is_storage_routing(routing):
 #   catchment, link, groundwater: a catchment or a link has a model, or a link one for groundwater,
 #     that is part of Source itself. These act in each time step, and no table states them. A run uses
 #     a link's groundwater model only if it is the active one and the routing is storage routing
-#   plugin on catchment, plugin on link, plugin groundwater: the same, but the model is a plugin's
+#   plugin on catchment, plugin on link, plugin groundwater: the same, but the model is a plugin's. The
+#     first two are also for a link, a catchment or a functional unit in it whose own type is a plugin's
 #
 # GetInstructions gives the lines a run applies. Lines starting with // are comments. The changes
 # of the parent input set count even if they aren't linked to this set's: Source 6.10 then leaves
@@ -414,13 +415,21 @@ operations = scenario.OperationsMaster
 if operations is not None and operations.OperationsEnabled:
     result.append(['operations', '', 0])
 
+def add_type(kind, element, target):
+    if not is_sources_own(target):
+        result.append([kind, element.DisplayName, target.GetType().FullName])
+
 def add_models(kind, plugin_kind, element, models):
     for model in models or []:
         result.append([kind if is_sources_own(model) else plugin_kind, element.DisplayName, model.GetType().FullName])
 
 for c in scenario.Network.Catchments:
+    add_type('plugin on catchment', c, c)
+    for fu in c.FunctionalUnits:
+        add_type('plugin on catchment', c, fu)
     add_models('catchment', 'plugin on catchment', c, c.CatchmentModels)
 for link in scenario.Network.Links:
+    add_type('plugin on link', link, link)
     add_models('link', 'plugin on link', link, link.PluginDataModels)
     if link.ActiveGroundwaterModel is not None and is_storage_routing(link.FlowRouting):
         add_models('groundwater', 'plugin groundwater', link, [link.ActiveGroundwaterModel])
