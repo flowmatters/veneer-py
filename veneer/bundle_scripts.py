@@ -77,6 +77,10 @@ def element_plugin_models():
 # and model being of a type listed here: these hold no such model except where the script looks.
 # Any other type of Source's own, of an element or of anything on a node makes the kind other.
 #
+# The same goes for a constituent's generation or filter model, which must also not be in an unlisted
+# constituent model or an unlisted type of constituent data. An in-stream model that isn't found is
+# other: Source keeps copies of these, one for each division of a link, in places not looked at here.
+#
 # Plugin models on the scenario, links and catchments are reported to the user, as what they do isn't
 # known, and the tables give the types of runoff and routing models. So a plugin's model in those places
 # doesn't make the kind other: it is plugin for something of the plugin's, and unsure for a model that
@@ -94,6 +98,10 @@ unknown = []
 plugin_models = unknown_plugin_models() + element_plugin_models()
 # The names of the assemblies of these and of the plugins' other types that are found below
 plugins = set([plugin_of(m) for m in plugin_models])
+# What constituents have that could hold another constituent model: unlisted types, and whether any
+# constituent model is a plugin's
+unknown_constituents = []
+plugin_constituents = []
 
 def check_strictly(target, *known):
     # For what isn't only a model that the plugin added: a plugin's type is as unknown as one of Source's own
@@ -124,6 +132,31 @@ def other(target, name, kind='other'):
 
 def constituent(target, name):
     other(target, name, 'constituent')
+    if target is not None and target.GetType().FullName not in constituent_models:
+        (unknown_constituents if is_sources_own(target) else plugin_constituents).append(target.GetType().FullName)
+
+constituent_models = [
+    'RiverSystem.Catchments.Models.ContaminantGenerationModels.' + name for name in (
+        'EmcDwcCGModel', 'ExportRateModel', 'NilConstituent', 'ObservedCGModel', 'SedNetCGModel', 'SedNetCGModelFlowInMM')] + [
+    'RiverSystem.Catchments.Models.ContaminantFilteringModels.' + name for name in (
+        'LoadBasedNutrientDeliveryRatio', 'LoadBasedSedimentDeliveryRatio', 'Music_K_CStar_E2', 'PassThroughFilter',
+        'PercentageRemovalFilter')] + [
+    'RiverSystem.Catchments.Models.RiparianParticulateModel.RiparianParticulateFilter'] + [
+    'RiverSystem.Quality.SourceSinkModels.' + name for name in (
+        'LinkConstituentDecayModel', 'NullLinkInstreamModel', 'NutrientTransportEMSS', 'SedimentTransportEMSS',
+        'NullStorageInstreamModel', 'StorageConstituentDecayModel')]
+constituent_data = ['RiverSystem.Constituents.%sConstituentData' % name for name in (
+    'CatchmentElement', 'LinkElement', 'NetworkElement', 'StorageElement', 'GroundWaterRouting')] + [
+    'RiverSystem.Nodes.Gauge.GaugeElementConstituentData']
+
+def is_generation_or_filter(target):
+    kind = target.GetType()
+    while kind is not None:
+        if kind.FullName in ('RiverSystem.Catchments.Models.BaseConstituentGenerationModel',
+                             'RiverSystem.Catchments.Models.BaseFilteringModel'):
+            return True
+        kind = kind.BaseType
+    return False
 
 def each(target, name):
     return getattr(target, name, None) or []
@@ -132,10 +165,12 @@ network = scenario.Network
 for element in network.ConstituentsManagement.Elements:
     name = 'constituents of %s' % element.DisplayName
     data = getattr(element, 'Data', None)
+    if element.GetType().FullName not in constituent_data:
+        unknown_constituents.append(element.GetType().FullName)
     for model in each(data, 'ProcessingModels'):
         constituent(model.Model, name + ' / ' + model.Constituent.Name)
     for played in each(data, 'ConstituentPlayedValues'):
-        constituent(played, name + ' / ' + played.Constituent.Name)
+        other(played, name + ' / ' + played.Constituent.Name, 'constituent')
     for unit in each(element, 'FunctionalUnitData'):
         for model in each(unit, 'ConstituentModels'):
             for source in each(model, 'ConstituentSources'):
@@ -200,14 +235,17 @@ def find_owner(usage):
     name = usage.Name or 'an object of type ' + target.GetType().FullName
     if any(target is m for m in plugin_models):
         return ['plugin', -1, name]
-    if not isinstance(target, (RainfallRunoffModel, AbstractFlowRouting)):
+    could_hold = unknown
+    if is_generation_or_filter(target):
+        could_hold = unknown + unknown_constituents
+    elif not isinstance(target, (RainfallRunoffModel, AbstractFlowRouting)):
         # With an unknown element or model, it could belong to that instead
         if not unknown and plugin_of(target) in plugins and not is_sources_own(target):
             return ['plugin', -1, name]
         return ['other', -1, name]
-    if unknown:
-        return ['other', -1, name + ' (not found in the model, but ' + unknown[0] + ' might use it)']
-    return ['unsure' if plugins else 'replaced', -1, name]
+    if could_hold:
+        return ['other', -1, name + ' (not found in the model, but ' + could_hold[0] + ' might use it)']
+    return ['unsure' if plugins or plugin_constituents else 'replaced', -1, name]
 
 def property_of(usage):
     ri = usage.ReflectedItem
@@ -226,7 +264,7 @@ def path_of(group):
 # Says what the tables don't of the runoff, routing and constituent models, as
 #   types: [[type, whether it is Source's own], ...], each once
 #   filters: [[type, whether it is Source's own, place, whether it changes the flow], ...], for each
-#     constituent filter
+#     constituent filter but Source's own PassThroughFilter, which does nothing. Source starts with it
 #
 # A filter changes the flow if it has the interface that Source uses for that, named here as in 6.10.
 # None of Source's own had it.
@@ -236,6 +274,7 @@ def path_of(group):
 MODEL_FACTS_SCRIPT = PLUGIN_MODELS_SCRIPT + '''
 import RiverSystem.Constituents.CatchmentElementConstituentData as CatchmentElementConstituentData
 flow_modifier = 'RiverSystem.Catchments.Models.IConstituentFilterModelFlowModifier'
+passes_through = 'RiverSystem.Catchments.Models.ContaminantFilteringModels.PassThroughFilter'
 types = []
 filters = []
 looked_at = {}
@@ -260,7 +299,7 @@ for element in network.ConstituentsManagement.Elements:
         for constituent in unit.ConstituentModels:
             for source in constituent.ConstituentSources:
                 models.append(source.GenerationModel)
-                if source.FilterModel is None:
+                if source.FilterModel is None or look_at(source.FilterModel) == [passes_through, True]:
                     continue
                 changes_flow = flow_modifier in [i.FullName for i in source.FilterModel.GetType().GetInterfaces()]
                 place = ' / '.join([element.DisplayName, unit.DisplayName, constituent.Constituent.Name])

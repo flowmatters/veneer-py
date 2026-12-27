@@ -95,7 +95,7 @@ If the export can't be complete, it stops with the reason. The reasons are liste
 | `plugins_on_catchments` | catchments | the same for catchments and the functional units in them, whose flow the plugin can change |
 | `plugin_types_on_elements` | types of model | the plugin models on those links and catchments, and any plugin's own types of link, catchment or functional unit |
 | `plugin_inputs` | time series and functions | used by a plugin's model, so not exported |
-| `constituent_filters` | types of model | the constituent filters in the project. None is of the kind that Source lets change the flow. Their settings aren't exported. `PassThroughFilter`, which Source gives a constituent until another is chosen, does nothing |
+| `constituent_filters` | types of model | the constituent filters in the project. None is of the kind that Source lets change the flow. Their settings aren't exported. Source's own `PassThroughFilter`, which does nothing, isn't listed |
 | `plugin_constituent_models` | types of model | constituent models from a plugin: generation, filter or in-stream models. The export can't tell whether they change the flow, so the flows may differ from Source |
 | `constituent_attachments` | time series and functions | used by constituent models, so not exported |
 | `possible_leftovers` | time series and functions | on models that aren't in the network. Probably left over from models that have been replaced, but a plugin's model might use them. Not exported |
@@ -153,7 +153,7 @@ A plugin's model on a catchment, on a link or on the scenario as a whole gives a
 
 It also stops if Source or Veneer gives an incomplete answer, such as values for only some of the models. The message names what was asked for.
 
-Source can keep the time series and functions of a runoff or routing model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
+Source can keep the time series and functions of a runoff, routing, constituent generation or constituent filter model that has since been replaced. They have no effect on the model, so they are left out, with a warning.
 
 ## Starting Source from another program
 

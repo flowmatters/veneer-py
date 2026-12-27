@@ -1653,6 +1653,85 @@ def test_constituent_models_are_told_apart_from_the_rest(scenario, monkeypatch):
         assert scenario.owner(target, monkeypatch) == ['constituent', -1, 'constituents of link 1 / TSS']
 
 
+GENERATION, FILTERS = ['RiverSystem.Catchments.Models.Contaminant%sModels.' % n for n in ('Generation', 'Filtering')]
+KNOWN_FILTER = FILTERS + 'PassThroughFilter'
+
+
+class Generation(SourceObject):
+    type_name = GENERATION + 'EmcDwcCGModel'
+    base_type = SourceObject(FullName='RiverSystem.Catchments.Models.BaseConstituentGenerationModel', BaseType=None)
+
+
+class Filter(SourceObject):
+    type_name = FILTERS + 'PercentageRemovalFilter'
+    base_type = SourceObject(FullName='RiverSystem.Catchments.Models.BaseFilteringModel', BaseType=None)
+
+
+class InStream(SourceObject):
+    type_name = 'RiverSystem.Quality.SourceSinkModels.LinkConstituentDecayModel'
+    base_type = SourceObject(FullName='RiverSystem.SourceSinkModel', BaseType=None)
+
+
+@pytest.fixture
+def constituents(scenario):
+    """The scenario, with a generation, a filter and an in-stream model that Source is known to have."""
+    scenario.elements = [_constituent_element(Generation(), Filter()), _in_stream_element(InStream())]
+    return scenario
+
+
+@pytest.mark.parametrize('model', [Generation, Filter])
+def test_a_constituent_model_that_nothing_has_was_replaced(constituents, monkeypatch, model):
+    assert constituents.owner(model(), monkeypatch, 'Load') == ['replaced', -1, 'Load']
+    source, = constituents.elements[0].FunctionalUnitData[0].ConstituentModels[0].ConstituentSources
+    in_use = source.GenerationModel if model is Generation else source.FilterModel
+    assert constituents.owner(in_use, monkeypatch)[0] == 'constituent'
+
+
+def test_an_in_stream_model_that_nothing_has_stops_the_export(constituents, monkeypatch):
+    # Source keeps copies of these for a run, which the script doesn't look for
+    assert constituents.owner(InStream(), monkeypatch, 'Decay')[0] == 'other'
+
+
+def _add_constituent_model(place, type_name):
+    def change(scenario):
+        catchment, link = scenario.elements
+        source, = catchment.FunctionalUnitData[0].ConstituentModels[0].ConstituentSources
+        if place == 'in-stream':
+            link.Data.ProcessingModels[0].Model = InStream(type_name)
+        else:
+            setattr(source, place, SourceObject(type_name))
+    return change
+
+
+@pytest.mark.parametrize('change', [
+    _add_constituent_model(place, 'RiverSystem.Unlisted') for place in ('GenerationModel', 'FilterModel', 'in-stream')] + [
+    lambda s: setattr(s.elements[1], 'type_name', 'RiverSystem.UnlistedData'),
+    lambda s: setattr(s.elements[1], 'type_name', 'Plugin.Data'),
+    lambda s: setattr(s.nodes[0], 'NodeModel', NodeModel('RiverSystem.Unlisted'))])
+@pytest.mark.parametrize('model', [Generation, Filter])
+def test_a_constituent_model_that_an_unknown_type_could_hold_stops_the_export(constituents, monkeypatch, change, model):
+    change(constituents)
+    kind, _, name = constituents.owner(model(), monkeypatch, 'Load')
+    assert kind == 'other' and 'Load' in name and 'might use it' in name
+
+
+@pytest.mark.parametrize('place', ['GenerationModel', 'FilterModel', 'in-stream'])
+@pytest.mark.parametrize('model', [Generation, Filter, Runoff, Routing])
+def test_a_model_that_a_plugins_constituent_model_could_hold_may_be_left_over(constituents, monkeypatch, place, model):
+    _add_constituent_model(place, 'Plugin.Model')(constituents)
+    assert constituents.owner(model(), monkeypatch, 'Load') == ['unsure', -1, 'Load']
+
+
+def test_a_plugin_elsewhere_could_hold_a_constituent_model(constituents, monkeypatch):
+    constituents.link.PluginDataModels.append(SourceObject('Plugin.LinkData'))
+    assert constituents.owner(Generation(), monkeypatch, 'Load') == ['unsure', -1, 'Load']
+
+
+def test_unlisted_constituent_models_do_not_change_what_is_said_of_runoff(constituents, monkeypatch):
+    _add_constituent_model('GenerationModel', 'RiverSystem.Unlisted')(constituents)
+    assert constituents.owner(Runoff(), monkeypatch, 'Rain') == ['replaced', -1, 'Rain']
+
+
 # --- What the export asks of every model
 
 FLOW_MODIFIER = 'RiverSystem.Catchments.Models.IConstituentFilterModelFlowModifier'
@@ -1691,6 +1770,16 @@ def test_a_filter_that_changes_flow_is_found_by_its_interface(scenario, monkeypa
     scenario.elements = [_constituent_element(filter_model=wetland, name='Mill Creek')]
     assert _model_facts(scenario, monkeypatch)['filters'] == [
         ['Example.Plugins.Wetland', False, 'Mill Creek / Forest / TSS', changes]]
+
+
+@pytest.mark.parametrize('type_name, assembly, listed', [
+    (KNOWN_FILTER, None, False), ('Example.Plugins.PassThroughFilter', None, True),
+    (KNOWN_FILTER, 'Example.Plugins', True), (FILTERS + 'PercentageRemovalFilter', None, True)])
+def test_sources_filter_that_does_nothing_is_left_out(scenario, monkeypatch, type_name, assembly, listed):
+    scenario.elements = [_constituent_element(filter_model=SourceObject(type_name, assembly=assembly)),
+                         _constituent_element(filter_model=SourceObject(KNOWN_FILTER), name='B')]
+    found = _model_facts(scenario, monkeypatch)['filters']
+    assert [f[0] for f in found] == ([type_name] if listed else [])
 
 
 @pytest.mark.parametrize('missing', ['FilterModel', 'ConstituentSources', 'ConstituentModels', 'FunctionalUnitData'])
