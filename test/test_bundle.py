@@ -3151,6 +3151,37 @@ def test_names_that_become_one_are_counted(stub, tmp_path):
     assert warning['items'] == ['Flow (3 of this name)', 'Rain', '(a name with a file path in it) (2 of this name)']
 
 
+def _use_unnameable_types(stub, *names):
+    '''Give each unit but the first a plugin's runoff model of one of these types.'''
+    stub.runoff[1:] = [Row(('B', 'Unit %d' % i), name) for i, name in enumerate(names)]
+    for name in names:
+        stub.model.types[name] = {'inputs': [], 'parameters': []}
+        stub.model_facts['types'].append([name, False])
+
+
+def test_types_without_settings_are_the_last_to_be_left_out_of_the_lists(stub, tmp_path, monkeypatch):
+    names = ['Example.Plugins.Wet<%s>' % (c * 900) for c in 'ABC']
+    _use_unnameable_types(stub, *names)
+    stub.start_changes = [['plugin on link', 'Long Reach %080d' % i, 'Example.Plugins.Leak'] for i in range(20)]
+    monkeypatch.setattr(veneer.bundle, 'MAX_RUN_CONFIG_BYTES', 4200)
+    extract(stub, tmp_path)
+    found = _warnings_by_code(tmp_path)
+    assert found['settings_not_exported']['items'] == names            # though it is the longest
+    assert found['plugins_on_links']['items'] == []
+    assert (tmp_path/'run_config.json').stat().st_size <= 4200
+
+
+@pytest.mark.parametrize('limit, value', [
+    ('MAX_RUN_CONFIG_BYTES', 2000), ('MAX_WARNING_NAMES', 2), ('MAX_WARNING_TEXT', 900)])
+def test_types_without_settings_that_cannot_all_be_named_stop_the_export(stub, tmp_path, monkeypatch, limit, value):
+    _use_unnameable_types(stub, *['Example.Plugins.Wet<%s>' % (c * 900) for c in 'ABC'])
+    extract(stub, tmp_path/'within')
+    monkeypatch.setattr(veneer.bundle, limit, value)
+    with pytest.raises(BundleError, match='types of plugin model.* must be listed in full'):
+        write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert not (tmp_path/'m.zip').exists()
+
+
 # --- What messages leave out
 
 

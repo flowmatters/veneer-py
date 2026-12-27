@@ -60,6 +60,10 @@ MAX_WARNING_NAMES = 10000
 MAX_WARNING_TEXT = 1000
 MAX_RUN_CONFIG_BYTES = 4000000
 
+# The warning whose names must all be there in full. Without them, a model without tables looks like a
+# damaged export
+NEVER_SHORTENED = 'settings_not_exported'
+
 MANIFEST = 'manifest.json'
 
 DATA_SOURCE_PREFIX = '/dataSources/'
@@ -302,6 +306,11 @@ class BundleExtractor(SourceExtractor):
 
     def _add_warning(self, code, items):
         '''Add a warning to the export, about the items with these names. Too long a list is left empty.'''
+        if code == NEVER_SHORTENED:
+            found = _without_repeats(items)
+            if len(found) > MAX_WARNING_NAMES or any(len(name) > MAX_WARNING_TEXT for name in found):
+                raise self._cannot_list_types()
+
         def public(name):
             for text in (name, ntpath.basename(name)):
                 if not _has_private_text(text, self.private):
@@ -319,20 +328,28 @@ class BundleExtractor(SourceExtractor):
         if len(names) > MAX_WARNING_NAMES:
             self._empty_warning(self.warnings[-1])
 
+    def _cannot_list_types(self):
+        return BundleError('The project has types of plugin model with names that a file can\'t have. They must be listed '
+                           'in full in the export, but there are too many of them, or their names are too long')
+
     def _empty_warning(self, warning):
         '''Leave out the names, and say how many there are.'''
         warning['items'] = []
         warning['message'] += ' There are %d of them, too many to list.' % self.warning_counts[warning['code']]
 
     def _shorten_warnings(self):
-        '''Leave out the longest lists of names until run_config.json keeps to its limit.'''
+        '''
+        Leave out the longest lists of names until run_config.json keeps to its limit. Refuse the
+        project if it can't, because of the one list that is never left out.
+        '''
         def size(value):
             return len(json.dumps(value))           # which is all ASCII, as in the file
         total = size(dict(self.run_config, warnings=self.warnings))
         while total > MAX_RUN_CONFIG_BYTES:
-            longest = max(self.warnings, key=lambda w: size(w['items']), default=None)
-            if longest is None or not longest['items']:
-                return
+            lists = [w for w in self.warnings if w['items'] and w['code'] != NEVER_SHORTENED]
+            if not lists:
+                raise self._cannot_list_types()
+            longest = max(lists, key=lambda w: size(w['items']))
             before = size(longest)
             self._empty_warning(longest)
             total += size(longest) - before
