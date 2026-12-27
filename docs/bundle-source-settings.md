@@ -12,6 +12,8 @@ Saved properties that aren't listed are exported as they are, are part of a sett
 
 A warning is logged, and is in `run_config.json`. `WARNINGS` in `veneer/bundle.py` has them all.
 
+**Version of the format.** `schema_version` in `manifest.json` is 2.1.0. Compared with 2.0.0, plugins' models on links and catchments, constituent models and some settings of plugins' models give a warning instead of stopping the export, so a type of model in `settings_not_exported` has no tables of its own. An export of 2.1.0 has no constituent filter that changes the flow. In 2.0.0 that wasn't checked. The warnings keep to limits: at most 100, with 10,000 names in each, 1,000 characters in a name or message, and 4,000,000 bytes in all of `run_config.json`.
+
 ## Links
 
 | Property | Decision | Reason |

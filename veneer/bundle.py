@@ -50,7 +50,15 @@ from veneer.utils import _unicode_literal
 
 logger = logging.getLogger(__name__)
 
-BUNDLE_SCHEMA_VERSION = '2.0.0'
+# 2.1.0 says of plugins and constituents what stopped the export before, in the warnings, and keeps
+# those to the limits below. An export of 2.1.0 has no constituent filter that changes the flow
+BUNDLE_SCHEMA_VERSION = '2.1.0'
+
+# Whatever reads the export can refuse more than these: names in a warning, characters in a name or a
+# message, and bytes in all of run_config.json. Nor are there ever more than 100 warnings
+MAX_WARNING_NAMES = 10000
+MAX_WARNING_TEXT = 1000
+MAX_RUN_CONFIG_BYTES = 4000000
 
 MANIFEST = 'manifest.json'
 
@@ -257,6 +265,7 @@ class BundleExtractor(SourceExtractor):
         self.current_dest = self.dest
         self._ensure()
         self.warnings = []
+        self.warning_counts = {}        # code -> how many names it is about
         self.model_types = {}
         # Types of plugins' models: without tables, and with a private value replaced
         self.without_settings = []
@@ -288,19 +297,45 @@ class BundleExtractor(SourceExtractor):
         self._reload_data_sources(paths)
         self._extract_input_series(paths)
         # Last, as it holds the warnings
+        self._shorten_warnings()
         self.write_json('run_config', dict(self.run_config, warnings=self.warnings))
 
     def _add_warning(self, code, items):
-        '''Add a warning to the export, about the items with these names.'''
+        '''Add a warning to the export, about the items with these names. Too long a list is left empty.'''
         def public(name):
             for text in (name, ntpath.basename(name)):
                 if not _has_private_text(text, self.private):
                     return text
             return '(a name with a file path in it)'
+
+        def cut(name, end=''):
+            room = MAX_WARNING_TEXT - len(end)
+            return (name if len(name) <= room else name[:room - 3] + '...') + end
         # Different names can become the same one
-        names = Counter(public(name) for name in _without_repeats(items))
+        names = Counter(cut(public(name)) for name in _without_repeats(items))
+        self.warning_counts[code] = sum(names.values())
         self.warnings.append({'code': code, 'message': WARNINGS[code], 'items': [
-            name if count == 1 else '%s (%d of this name)' % (name, count) for name, count in names.items()]})
+            name if count == 1 else cut(name, ' (%d of this name)' % count) for name, count in names.items()]})
+        if len(names) > MAX_WARNING_NAMES:
+            self._empty_warning(self.warnings[-1])
+
+    def _empty_warning(self, warning):
+        '''Leave out the names, and say how many there are.'''
+        warning['items'] = []
+        warning['message'] += ' There are %d of them, too many to list.' % self.warning_counts[warning['code']]
+
+    def _shorten_warnings(self):
+        '''Leave out the longest lists of names until run_config.json keeps to its limit.'''
+        def size(value):
+            return len(json.dumps(value))           # which is all ASCII, as in the file
+        total = size(dict(self.run_config, warnings=self.warnings))
+        while total > MAX_RUN_CONFIG_BYTES:
+            longest = max(self.warnings, key=lambda w: size(w['items']), default=None)
+            if longest is None or not longest['items']:
+                return
+            before = size(longest)
+            self._empty_warning(longest)
+            total += size(longest) - before
 
     def write_json(self, fn, data):
         # Closed here, so that a failure to write it isn't lost

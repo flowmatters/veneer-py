@@ -2889,7 +2889,7 @@ def test_bundle_lists_its_files(stub, tmp_path):
     assert out == tmp_path/'m.zip'
     with zipfile.ZipFile(out) as z:
         man = json.loads(z.read('manifest.json'))
-        assert man['schema_version'] == '2.0.0' and man['source_version'] == stub.source_version
+        assert man['schema_version'] == '2.1.0' and man['source_version'] == stub.source_version
         assert man['files'] == sorted(set(z.namelist()) - {'manifest.json'})
 
 
@@ -2903,6 +2903,7 @@ def test_manifest(stub, tmp_path):
             digest.update(z.read(name))
     assert set(man) == {'schema_version', 'model_name', 'source_version', 'veneer_version',
                         'extractor_version', 'exported_at', 'sha256', 'files'}
+    assert man['schema_version'] == veneer.bundle.BUNDLE_SCHEMA_VERSION == '2.1.0'
     assert man['model_name'] == 'Mini' and man['veneer_version'] == '20261104'
     assert man['extractor_version'] == 'veneer-py ' + veneer.__version__
     assert datetime.fromisoformat(man['exported_at']).utcoffset().total_seconds() == 0
@@ -3054,6 +3055,83 @@ def test_every_warning_is_described():
     readme = (Path(__file__).parents[1] / 'README.md').read_text(encoding='utf-8')
     for code, message in veneer.bundle.WARNINGS.items():
         assert re.fullmatch('[a-z]+(_[a-z]+)*', code) and message.endswith('.') and '`%s`' % code in readme
+        # With what is added if there are too many names
+        assert len(message) < veneer.bundle.MAX_WARNING_TEXT - 100
+    assert len(veneer.bundle.WARNINGS) <= 100             # each is there at most once
+
+
+def _warnings_by_code(folder):
+    return {w['code']: w for w in json.loads((folder/'run_config.json').read_text())['warnings']}
+
+
+def test_a_list_that_is_too_long_is_left_empty(stub, tmp_path):
+    stub.start_changes = [['plugin on link', 'Reach %d' % i, 'Example.Plugins.Leak'] for i in range(10001)]
+    extract(stub, tmp_path)
+    found = _warnings_by_code(tmp_path)
+    assert found['plugins_on_links']['items'] == []
+    assert found['plugins_on_links']['message'].endswith('There are 10001 of them, too many to list.')
+    assert found['plugins_on_links']['message'].startswith(veneer.bundle.WARNINGS['plugins_on_links'])
+    assert found['plugin_types_on_elements']['items'] == ['Example.Plugins.Leak']
+
+
+def test_a_list_as_long_as_the_limit_is_kept(stub, tmp_path):
+    stub.start_changes = [['plugin on link', 'Reach %d' % (i % 10000), 'Example.Plugins.Leak'] for i in range(10001)]
+    extract(stub, tmp_path)
+    assert len(warnings_of(tmp_path)['plugins_on_links']) == 10000
+
+
+def test_names_and_sentences_keep_to_the_limit(stub, tmp_path):
+    stub.start_changes = [['plugin on link', 'R' * 1500, 'Example.Plugins.Leak']]
+    extract(stub, tmp_path)
+    assert warnings_of(tmp_path)['plugins_on_links'] == ['R' * 997 + '...']
+
+
+def test_a_name_of_the_limit_is_kept_and_counted_names_keep_to_it(stub, tmp_path):
+    stub.start_changes = [['plugin on link', name, 'Example.Plugins.Leak']
+                          for name in ('R' * 1000, 'S' * 1000 + 'a', 'S' * 1000 + 'b')]
+    extract(stub, tmp_path)
+    kept, counted = warnings_of(tmp_path)['plugins_on_links']
+    assert kept == 'R' * 1000
+    assert len(counted) == 1000 and counted.endswith('... (2 of this name)')
+
+
+def test_private_text_beyond_the_limit_of_a_name_is_found_too(stub, tmp_path):
+    stub.start_changes = [['plugin on link', 'R' * 990 + ' D:\\data\\x', 'Example.Plugins.Leak']]
+    out = write_bundle(stub, tmp_path/'m.zip', 'Mini')
+    assert _warnings_in(out)[0]['items'] == ['x']
+
+
+def _five_long_lists(stub, sizes, character='x'):
+    '''Give the export five codes, each with 10,000 names of the sizes given.'''
+    def names(size):
+        return ['%05d' % i + character * (size - 5) for i in range(10000)]
+    links, catchments, leftovers, plugins, constituents = map(names, sizes)
+    stub.start_changes = [['plugin on link', n, 'Example.Plugins.Leak'] for n in links]
+    stub.start_changes += [['plugin on catchment', n, 'Example.Plugins.Leak'] for n in catchments]
+    stub.other_uses = [['function', kind, -1, 'an object', 'k', n, True] for kind, found in (
+        ('replaced', leftovers), ('plugin', plugins), ('constituent', constituents)) for n in found]
+    return ['plugins_on_links', 'plugins_on_catchments', 'leftovers', 'plugin_inputs', 'constituent_attachments']
+
+
+@pytest.mark.parametrize('sizes, character, emptied', [
+    ([200] * 5, 'x', 4), ([190, 190, 60, 200, 60], 'x', 2),
+    ([100] * 5, '\u00e9', 5)])                          # which takes 6 bytes in the file
+def test_all_lists_together_keep_to_the_files_limit(stub, tmp_path, sizes, character, emptied):
+    codes = _five_long_lists(stub, sizes, character)
+    extract(stub, tmp_path)
+    assert (tmp_path/'run_config.json').stat().st_size <= 4000000
+    found = _warnings_by_code(tmp_path)
+    assert set(found) == set(codes) | {'plugin_types_on_elements'}
+    empty = [code for code in codes if not found[code]['items']]
+    assert len(empty) == emptied
+    for code in codes:
+        message = veneer.bundle.WARNINGS[code]
+        if code in empty:
+            message += ' There are 10000 of them, too many to list.'
+        assert found[code]['message'] == message and len(found[code]['items']) in (0, 10000)
+    # The longest is emptied first
+    size = dict(zip(codes, sizes))
+    assert min(size[c] for c in empty) >= max([size[c] for c in codes if c not in empty] or [0])
 
 
 @pytest.mark.parametrize('name, item', [

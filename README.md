@@ -86,7 +86,7 @@ With `--project`, the command opens the project, changes it in memory only and c
 
 If the export can't be complete, it stops with the reason. The reasons are listed below. What it leaves out or can't tell, but doesn't stop for, is a warning.
 
-**Warnings.** The command shows them, and they are in the zip, as `warnings` in `run_config.json`. That is always a list, empty if there are none, of `{"code": "...", "message": "...", "items": ["...", ...]}`. The items are the names the message is about. A name that holds a file path is cut to the file's name, or left out. If several names become the same one, it is there once, with how many: `rain.csv (2 of this name)`. Each code is there at most once:
+**Warnings.** The command shows them, and they are in the zip, as `warnings` in `run_config.json`. That is always a list, empty if there are none, of `{"code": "...", "message": "...", "items": ["...", ...]}`. The items are the names the message is about. A name that holds a file path is cut to the file's name, or left out. If several names become the same one, it is there once, with how many: `rain.csv (2 of this name)`. A name has at most 1,000 characters: a longer one is cut, and ends in `...`. A list of more than 10,000 names is left empty, and the message then ends with how many there are. So are the longest lists if `run_config.json` would be larger than 4,000,000 bytes. Each code is there at most once:
 
 | Code | Items | Meaning |
 |---|---|---|
